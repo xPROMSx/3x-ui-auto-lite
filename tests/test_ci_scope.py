@@ -21,31 +21,31 @@ def png(rgb=b'\xff\xff\xff'):
 
 
 class CIScope(unittest.TestCase):
-    def test_cdn_documentation_languages_sections_prompts_and_legacy_anchors(self):
+    def test_lite_readmes_describe_unreleased_project_and_valid_links(self):
         from ci_scope import references, local_path
-        for language in ('','EN','AR','ES','FA','TR','ZH_CN'):
-            name='README'+('_'+language if language else '')+'.md'
-            text=(ROOT/name).read_text()
-            self.assertEqual(text.count('<a id="xhttp-cdn"></a>'),1,name)
-            heading=re.search(r'(?m)^#### 4\.4\. 🌐 .*VLESS \+ XHTTP.*$',text)
-            self.assertIsNotNone(heading,name)
-            self.assertIn('### 6. 🛡️ AdGuard Home + DNS-over-HTTPS',text)
-            self.assertRegex(text,r'(?m)^### 7\. 👤 ')
-            self.assertIn('<a id="6--adguard-home--dns-over-https"></a>',text)
-            prompt='Добавить дополнительное подключение XHTTP, совместимое с CDN? [y/N]:' if not language else 'Add an additional CDN-compatible XHTTP connection? [y/N]:'
-            self.assertIn('> `'+prompt+'`',text)
-            section=heading[0]+re.split(r'(?m)^(?:#{1,4} |---$)',text[heading.end():],maxsplit=1)[0]
-            for term in ('VLESS','XHTTP','packet-up','CDN','3X-UI','HTTPS','Host'):
-                self.assertIn(term,section,name)
-            self.assertRegex(text,r'(?m)^\| VLESS \+ XHTTP \|',name)
-            self.assertRegex(text,r'(?m)^\| VLESS \+ XHTTP [^|\n]*CDN[^|\n]* \|',name)
+        self.assertEqual({p.name for p in ROOT.glob('README*.md')},
+                         {'README.md', 'README_EN.md'})
+        for name, warning, other in (
+            ('README.md', 'Установка пока недоступна.', 'README_EN.md'),
+            ('README_EN.md', 'Installation is not available yet.', 'README.md'),
+        ):
+            text = (ROOT/name).read_text()
+            self.assertIn('> [!WARNING]', text)
+            self.assertIn(warning, text)
+            for term in ('3X-UI AUTO LITE', 'VLESS RAW REALITY Vision', 'VLESS XHTTP',
+                         'WARP', 'Backup / Restore', 'Update',
+                         'Telegram Web Proxy Manager', 'Flag Emojis Windows Installer'):
+                self.assertIn(term, text, name)
+            self.assertNotIn('bash x-ui-latest.sh', text, name)
+            self.assertIn(other, references(text), name)
             for link in references(text):
-                destination=local_path(ROOT,name,link)
+                destination = local_path(ROOT, name, link)
                 if destination is not None:
-                    self.assertTrue(destination.exists(),name+' references missing file')
-        pointer=(ROOT/'README_RU.md').read_text()
-        for fragment in ('xhttp-cdn','7--adguard-home--dns-over-https','7--автоматическое-создание-клиента-и-подписки'):
-            self.assertIn('README.md#'+fragment,pointer)
+                    self.assertTrue(destination.exists(), name+' references missing file')
+            for anchor in ('support-development', 'windows-flag-emojis', 'telemt-web-manager',
+                           'installation', 'why-this-project'):
+                self.assertIn('<a id="'+anchor+'"></a>', text, name)
+        self.assertTrue((ROOT/'assets/branding/logo.png').is_file())
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()

@@ -325,6 +325,6 @@ Publish the prepared Draft Release only with the owner's authorization, as a sta
 - `https://github.com/xPROMSx/3x-ui-auto-lite/releases/download/<tag>/x-ui-latest.sh` serves the specific published LITE version; do not modify published assets.
 - The single Raw GitHub fallback from `main` is available. It is development source and is not promised to match the published release.
 
-After the owner approves the LITE README adaptation, document the permanent LITE GitHub Releases Latest command and one Raw GitHub development fallback. The imported README files still describe AUTO NGINX and must remain unchanged until explicitly authorized. Do not add CDN, additional install methods, a download badge, telemetry or artificial downloads.
+The owner has approved Russian and English README adaptation. Until the first stable LITE release is authorized, both READMEs must state that installation is unavailable and omit installer commands. After release approval and separate README approval, document the permanent LITE GitHub Releases Latest command and one Raw GitHub development fallback. Do not add CDN, additional install methods, a download badge, telemetry or artificial downloads.
 
 User-facing project releases may include a short companion-project footer linking to [Telegram Web Proxy Manager](https://github.com/xPROMSx/telegram-web-proxy-manager); keep it secondary to the actual release changes.
