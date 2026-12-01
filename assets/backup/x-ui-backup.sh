@@ -1,0 +1,2939 @@
+#!/usr/bin/env bash
+# 3X-UI AUTO NGINX - https://github.com/xPROMSx/3x-ui-auto-nginx
+# Copyright (C) 2026 xPROMSx contributors
+# Material added by xPROMSx contributors is licensed GPL-3.0-only; inherited material keeps its authors' rights (see THIRD_PARTY_NOTICES.md).
+# Additional attribution terms (GPL-3.0 section 7) apply to material added by xPROMSx contributors: see docs/NOTICE.md
+
+# Managed 3x-ui Auto Nginx backup: same-host rollback or clean-host recovery, same OS/arch.
+# Usage: x-ui-backup {backup [--json]|inspect <archive>|restore <archive>|extract <archive> <new-directory>|list|update-hooks}
+set -Eeuo pipefail
+umask 077
+
+BACKUP_STORE=/var/backups/x-ui
+DB=/etc/x-ui/x-ui.db
+XRAY_DIR=/usr/local/x-ui/bin
+SYSCTL_FILE=/etc/sysctl.d/99-3x-ui-pro.conf
+XHTTP_SOCKET=/dev/shm/uds2023.sock
+LEGACY_CERTBOT_CRON='@monthly certbot renew --non-interactive --pre-hook "systemctl stop nginx" --post-hook "systemctl start nginx" > /dev/null 2>&1'
+PACKAGES=(nginx-full certbot sqlite3 curl wget jq ufw
+          netcat-openbsd mtr-tiny python3 python3-configobj python3-cryptography libcap2-bin ca-certificates openssl procps iproute2 tar gzip tzdata)
+RUNTIME_PATHS=(/etc/x-ui /usr/local/x-ui /usr/bin/x-ui)
+TREE_PATHS=(/opt/AdGuardHome /etc/nginx /etc/letsencrypt /root/cert /usr/local/lib/3x-ui-pro
+            /var/www/html /var/www/subpage)
+EXTRA_PATHS=(/etc/systemd/system/x-ui.service /etc/systemd/system/mtr-backend.service
+             /var/www/diagnostics/index.html /var/www/diagnostics/speedtest.js
+             /var/www/diagnostics/speedtest_worker.js "$SYSCTL_FILE")
+REQUIRED_PATHS=("$DB" /usr/local/x-ui/x-ui /usr/bin/x-ui /etc/nginx/nginx.conf
+                /etc/letsencrypt /etc/letsencrypt/renewal-hooks/deploy/3x-ui-auto-nginx /usr/local/lib/3x-ui-pro/mtr-backend.py
+                /var/www/html /var/www/subpage "${EXTRA_PATHS[@]:0:5}")
+STAGING= OUTPUT= STAGE=preflight
+BACKUP_FINISHED=0 RESUME_XUI=0 APT_UPDATED=0
+RESUME_CERTBOT_TIMER=0
+RESUME_AGH=0 ADGUARD_HOME=false AGH_ARCH=
+RESTORE_RECOVERY=0 RESTORE_MUTATED=0 ROLLBACK_DIR=
+declare -A OLD_ACTIVE=() OLD_ENABLED=()
+declare -A RESTORED_ACTIVE=() RESTORED_ENABLED=()
+BACKUP_SERVICE_STATES= RESTORE_DOT_WARNING=
+
+stage() { STAGE=$*; printf '\n==> %s\n' "$*"; }
+ok()    { printf '[OK] %s\n' "$*"; }
+warn()  { printf '[WARN] %s\n' "$*" >&2; }
+die()   { printf '[FAIL] %s\n' "$*" >&2; exit 1; }
+RULE='============================================================'
+# Colour only on a terminal, the same rule as msg_* in x-ui-latest.sh: paint FD ANSI-CODE TEXT. 38;5;208 is orange.
+paint() {
+    if [[ -t $1 && ${TERM:-dumb} != dumb && ! ${NO_COLOR+x} ]]; then printf '\e[%sm%s\e[0m' "$2" "$3"; else printf '%s' "$3"; fi
+}
+# Text between rules wraps by words to the rule width, counted in characters (UTF-8 under any LC_ALL).
+# A word longer than the line (a path, a URL) stays whole. Without python3 the text is printed unwrapped.
+wrap_rule() {
+    printf '%s' "$1" | python3 -I -c 'import sys, textwrap
+out = []
+for line in sys.stdin.buffer.read().decode("utf-8", "replace").rstrip("\n").split("\n"):
+    body = line.lstrip(" "); indent = line[:len(line) - len(body)]
+    out.append(textwrap.fill(body, 60, initial_indent=indent, subsequent_indent=indent, break_long_words=False, break_on_hyphens=False))
+sys.stdout.buffer.write(("\n".join(out) + "\n").encode())' 2>/dev/null || printf '%s\n' "$1"
+}
+# paint_wrapped FD ANSI-CODE TEXT: wrapped text, every line coloured separately.
+paint_wrapped() {
+    local line
+    while IFS= read -r line; do
+        [[ -z "$line" ]] || paint "$1" "$2" "$line"; printf '\n'
+    done < <(wrap_rule "$3")
+}
+# Red [FAIL] between rules; the caller prints the body and the closing rule.
+fail_frame() { printf '\n%s\n  ' "$RULE"; paint 2 '1;31' '[FAIL]'; printf '\n%s\n' "$RULE"; }
+# Refusal block: red [FAIL] between rules, then the orange text, Russian and English separated by an empty line.
+refusal_block() {
+    { fail_frame; paint_wrapped 2 '38;5;208' "$1"; printf '\n'; paint_wrapped 2 '38;5;208' "$2"; printf '%s\n' "$RULE"; } >&2
+}
+die_block() { refusal_block "$@"; exit 1; }
+require_root() { [[ $EUID -eq 0 ]] || die 'Run x-ui-backup as root.'; }
+
+cleanup() {
+    local result=$?
+    trap - EXIT ERR
+    if [[ ${1:-} == restore && -z $ROLLBACK_DIR ]] && (( result && ! RESTORE_MUTATED )); then
+        if [[ ${XUI_RESTORE_LANG:-en} == ru ]]; then
+            warn 'Данные проекта не изменены. Папка восстановления не создавалась.'
+        else
+            warn 'Restore stopped before replacing project data. No recovery directory was created.'
+        fi
+    fi
+    if (( RESTORE_RECOVERY )); then
+        # Retain the original restore failure even when recovery succeeds.
+        result=1
+        set +e
+        if recover_restore_target; then
+            warn 'Previous managed state/service states restored and checked; restore failed.'
+            [[ -z "$ROLLBACK_DIR" ]] || rm -rf -- "$ROLLBACK_DIR"
+        else
+            warn 'Automatic rollback could not be verified. Inspect nginx -t and systemctl status x-ui/nginx/AdGuardHome before retrying.'
+        fi
+        RESUME_CERTBOT_TIMER=0
+    fi
+    if (( result )) && [[ -n $ROLLBACK_DIR && -d $ROLLBACK_DIR ]]; then
+        local label
+        if [[ -f $ROLLBACK_DIR/ready ]]; then
+            label='Private recovery directory'
+            [[ ${XUI_RESTORE_LANG:-en} != ru ]] || label='Папка восстановления'
+        else
+            label='Incomplete recovery directory'
+            [[ ${XUI_RESTORE_LANG:-en} != ru ]] || label='Папка восстановления неполная'
+        fi
+        warn "$label: $ROLLBACK_DIR"
+    fi
+    if (( RESUME_XUI )); then
+        if systemctl start x-ui && systemctl is-active --quiet x-ui; then
+            ok 'x-ui returned to its original active state after failure'
+        else
+            printf '[FAIL] Cannot recover x-ui; run systemctl start x-ui.\n' >&2
+            result=1
+        fi
+    fi
+    if (( RESUME_AGH )); then
+        systemctl start AdGuardHome && systemctl is-active --quiet AdGuardHome || { warn 'Cannot recover AdGuardHome; run systemctl start AdGuardHome.'; result=1; }
+    fi
+    resume_certbot_timer || { warn 'Cannot restore certbot.timer; run systemctl start certbot.timer.'; result=1; }
+    if [[ -n "$OUTPUT" ]] && (( ! BACKUP_FINISHED )); then
+        rm -f -- "$OUTPUT" || { warn 'Cannot remove incomplete archive'; result=1; }
+    fi
+    if [[ -n "$STAGING" ]]; then
+        rm -rf -- "$STAGING" || { warn 'Cannot remove private staging directory'; result=1; }
+    fi
+    exit "$result"
+}
+
+cleanup_adguard() {
+    # Only the upstream-generated project unit is owned here; never run an old binary.
+    if systemctl cat AdGuardHome >/dev/null 2>&1 || systemctl is-active --quiet AdGuardHome 2>/dev/null; then
+        local fragment
+        fragment=$(systemctl show -p FragmentPath --value AdGuardHome) || return 1
+        [[ "$fragment" == /etc/systemd/system/AdGuardHome.service ]] || return 1
+        systemctl stop AdGuardHome && systemctl disable AdGuardHome || return 1
+        systemctl is-active --quiet AdGuardHome && return 1
+        rm -f /etc/systemd/system/AdGuardHome.service || return 1
+        systemctl daemon-reload || return 1
+    fi
+    rm -rf /opt/AdGuardHome || return 1
+    rm -f /etc/nginx/snippets/adguard.conf /etc/nginx/snippets/x-ui-auto-optional/adguard.conf || return 1
+    rm -f /usr/local/lib/3x-ui-pro/managed-adguard.sh
+}
+
+load_adguard_backup_state() {
+    ADGUARD_HOME=false
+    if [[ -e /opt/AdGuardHome || -e /etc/systemd/system/AdGuardHome.service ||
+          -e /etc/nginx/snippets/adguard.conf || -e /etc/nginx/snippets/x-ui-auto-optional/adguard.conf ||
+          -e /usr/local/lib/3x-ui-pro/managed-adguard.sh ]] ||
+       systemctl is-active --quiet AdGuardHome 2>/dev/null || systemctl is-enabled --quiet AdGuardHome 2>/dev/null; then
+        [[ -f /usr/local/lib/3x-ui-pro/managed-adguard.sh && ! -L /usr/local/lib/3x-ui-pro/managed-adguard.sh &&
+           -f /etc/nginx/snippets/x-ui-auto-optional/adguard.conf && ! -e /etc/nginx/snippets/adguard.conf ]] || die 'Partial AdGuard Home state.'
+        . /usr/local/lib/3x-ui-pro/managed-adguard.sh
+        # Historical installed helpers do not set AGH_DOH_PATH.
+        local snippet AGH_DOH_PATH=dns-query
+        agh_config && agh_unit || die 'AdGuard Home configuration/service contract is invalid.'
+        snippet=$(cat "$AGH_SNIPPET") || die 'Cannot read AdGuard Home nginx state.'
+        [[ "$snippet" == "$(agh_snippet)" || "$snippet" == "$(agh_snippet pre-ip-headers)" || ( $AGH_DOH_PATH == dns-query && "$snippet" == "$(agh_snippet legacy)" ) ]] || die 'AdGuard Home nginx state is inconsistent.'
+        [[ "$AGH_ARCH" == "$ARCH" ]] || die 'AdGuard Home architecture does not match the host.'
+        ADGUARD_HOME=true
+    fi
+}
+
+check_python_dependencies() {
+    python3 -c 'import configobj, cryptography' || die 'Required Python modules are unavailable: configobj, cryptography.'
+}
+
+pause_certbot_timer() {
+    local timer_state service_state
+    timer_state=$(systemctl is-active certbot.timer) || :
+    case "$timer_state" in
+        active) RESUME_CERTBOT_TIMER=1 ;;
+        inactive|failed) ;;
+        *) die 'Cannot determine certbot.timer state; retry after checking systemd.' ;;
+    esac
+    if (( RESUME_CERTBOT_TIMER )); then
+        systemctl stop certbot.timer || die 'Cannot pause certbot.timer.'
+    fi
+    service_state=$(systemctl is-active certbot.service) || :
+    case "$service_state" in
+        inactive|failed) ;;
+        *) die 'Certbot renewal is running or its state is unknown. No certificate state was copied or replaced; retry after it finishes.' ;;
+    esac
+}
+
+resume_certbot_timer() {
+    (( RESUME_CERTBOT_TIMER )) || return 0
+    systemctl start certbot.timer && systemctl is-active --quiet certbot.timer || return 1
+    RESUME_CERTBOT_TIMER=0
+}
+
+prepare_store() {
+    [[ ! -L "$BACKUP_STORE" ]] || die 'Backup store must not be a symlink.'
+    mkdir -p "$BACKUP_STORE"
+    chown root:root "$BACKUP_STORE"
+    chmod 0700 "$BACKUP_STORE"
+    STAGING=$(mktemp -d "$BACKUP_STORE/.${1}-XXXXXX")
+}
+
+host_identity() {
+    # os-release is trusted local OS state, never taken from the archive.
+    . /etc/os-release
+    OS_ID=$ID OS_VERSION=$VERSION_ID
+    ARCH=$(dpkg --print-architecture)
+    case "$OS_ID:$OS_VERSION" in
+        ubuntu:24.04|ubuntu:26.04|debian:13) ;;
+        *) die 'Supported OS: Ubuntu 24.04/26.04 or Debian 13.' ;;
+    esac
+}
+
+# apt-get that waits for the apt/dpkg locks (a fresh VPS updates itself for 10-60 minutes).
+# Without DPkg::Lock::Timeout every lock (lists, dpkg frontend, dpkg) fails at once with
+# "Could not get lock" in LC_ALL=C, so one 10 s retry loop covers all of them and the user sees
+# one block instead of apt's raw errors. apt output is shown only on failure, once, in a [FAIL] frame.
+# Usage: apt_wait_run PACKAGES COMMAND ARGS... (PACKAGES is the list named in that frame).
+apt_wait_run() {
+    local packages=$1 command=$2 log status waits=0 locked
+    shift 2
+    log=$(mktemp) || return 1
+    while :; do
+        status=0 locked=0
+        LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get "$command" "$@" > "$log" 2>&1 || status=$?
+        (( status )) && grep -Eq 'Could not get lock|Unable to acquire.*lock' "$log" && locked=1
+        (( locked && waits < 360 )) || break
+        (( waits )) || apt_wait_notice
+        (( ++waits % 6 )) || wrap_rule "$(printf 'Ожидание конца обновления: %d из 60 мин. Не перезагружайте сервер.\nWaiting for the system update: %d of 60 min. Do not reboot the server.' $((waits / 6)) $((waits / 6)))"
+        sleep 10
+    done
+    if (( status )); then
+        { fail_frame
+          if (( locked )); then
+              paint_wrapped 2 '38;5;208' 'Сервер всё ещё занят обновлением системы. Данные проекта не изменены. Подождите и запустите Restore снова, не перезагружая сервер.'
+              printf '\n'
+              paint_wrapped 2 '38;5;208' 'The server is still busy with a system update. Project data has not been changed. Wait and run Restore again without rebooting the server.'
+              printf '\n'
+          fi
+          wrap_rule "Пакеты / Packages: $packages"
+          printf '%s\n%s\n' "$(< "$log")" "$RULE"; } >&2
+    fi
+    rm -f "$log"
+    if (( waits && ! status )); then
+        paint 1 '1;32' $'[OK] Обновление системы завершено. Продолжаю Restore.\n[OK] System update finished. Continuing Restore.'; printf '\n'
+    fi
+    return "$status"
+}
+
+apt_wait_notice() {
+    printf '\n%s\n' "$RULE"
+    paint_wrapped 1 '1;36' $'  СЕРВЕР УСТАНАВЛИВАЕТ ОБНОВЛЕНИЯ СИСТЕМЫ\n  SERVER IS INSTALLING SYSTEM UPDATES'
+    printf '%s\n\n' "$RULE"
+    paint_wrapped 1 '1;33' $'Свежий сервер сам обновляется сразу после первого запуска. Это может занять от 10 до 60 минут.
+Restore продолжится автоматически, когда обновление закончится. Данные ещё не восстанавливались.
+НЕ ПЕРЕЗАГРУЖАЙТЕ и не выключайте сервер - это может сломать систему.
+Можно безопасно отменить по Ctrl+C и запустить Restore позже.
+
+A fresh server updates itself right after the first start. This can take 10-60 minutes.
+Restore will continue automatically when the update finishes. No data has been restored yet.
+DO NOT reboot or power off the server - this can break the system.
+You can safely cancel with Ctrl+C and run Restore later.'
+}
+
+install_missing_packages() {
+    local package status missing=()
+    for package in "$@"; do
+        status=$(dpkg-query -W -f='${Status}' "$package" 2>/dev/null) || status=
+        [[ "$status" == 'install ok installed' ]] || missing+=("$package")
+    done
+    if (( ${#missing[@]} )); then
+        stage 'Установка нужных программ / Installing required packages'
+        if (( ! APT_UPDATED )); then
+            apt_wait_run "${missing[*]}" update -qq || die 'Cannot update package lists; managed files have not been replaced.'
+            APT_UPDATED=1
+        fi
+        apt_wait_run "${missing[*]}" install -y --no-install-recommends "${missing[@]}" ||
+            die 'Dependency installation failed; managed files have not been replaced.'
+        paint 1 '1;32' '[OK] Программы установлены / Packages installed'; printf '\n'
+    fi
+}
+
+quick_check() {
+    local result
+    [[ -f "$1" && ! -L "$1" ]] || die 'SQLite database is missing or is a symlink.'
+    result=$(sqlite3 "$1" 'PRAGMA quick_check;' 2>/dev/null) || die 'SQLite quick_check failed.'
+    [[ "$result" == ok ]] || die 'SQLite quick_check found database corruption.'
+    ok 'SQLite database is consistent'
+}
+
+# Validate before extraction. Only managed paths and their parent directories are
+# accepted; links cannot redirect extraction or target arbitrary OS/security files.
+validate_archive() {
+    local -a runner=()
+    if [[ ${2:-restore} == extract || ${2:-restore} == client-db ]]; then runner=(exec)
+    elif [[ ${2:-restore} == inspect ]]; then
+        gzip -t -- "$1" 2>/dev/null || die 'Archive gzip integrity check failed.'
+    else gzip -t -- "$1" || die 'Archive gzip integrity check failed.'; fi
+    "${runner[@]}" python3 - "$1" "${2:-restore}" "${3:-}" "$DB" "$XRAY_DIR" "${REQUIRED_PATHS[@]}" -- \
+        "${RUNTIME_PATHS[@]:0:2}" "${TREE_PATHS[@]}" -- \
+        /usr/bin/x-ui "${EXTRA_PATHS[@]}" <<'PY'
+import errno, gzip, ipaddress, json, os, posixpath, re, shutil, signal, stat, sys, tarfile
+from contextlib import contextmanager
+from pathlib import PurePosixPath
+archive, mode, output, db, xray_dir, *paths = sys.argv[1:]
+split = paths.index('--')
+required, paths = paths[:split], paths[split + 1:]
+split = paths.index('--')
+trees = [p.lstrip('/') for p in paths[:split]]
+files = [p.lstrip('/') for p in paths[split + 1:]]
+allowed = trees + files
+required = ['files/' + p.lstrip('/') for p in required]
+db_member = 'files/' + db.lstrip('/')
+class ArchiveError(ValueError):
+    pass
+
+def fail(message):
+    raise ArchiveError(message)
+def clean(name):
+    if name.startswith('./'):
+        name = name[2:]
+    name = name.rstrip('/')
+    if not name or name.startswith('/') or any(ord(c) < 32 for c in name):
+        fail('Unsafe archive member name')
+    if any(p in ('', '.', '..') for p in name.split('/')):
+        fail('Unsafe archive member path')
+    return name
+def managed(path):
+    return path in files or any(path == p or path.startswith(p + '/') for p in trees)
+def permitted(name, directory):
+    if name == 'meta.json':
+        return not directory
+    if name == 'files':
+        return directory
+    if not name.startswith('files/'):
+        return False
+    path = name[6:]
+    return managed(path) or (directory and any(p.startswith(path + '/') for p in allowed))
+# Recovery uses only ordinary file streams. Never resolve archived links or modes.
+DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+def trusted_output_parent(fd):
+    info = os.fstat(fd)
+    # Only root/current UID may rename entries. Sticky shared parents (e.g. /tmp)
+    # protect our entries too; a non-sticky writable ancestor does not.
+    if info.st_uid not in (0, os.geteuid()) or (info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX):
+        fail('Untrusted output ancestor: use directories owned by root/current user without shared write access, or sticky parents')
+@contextmanager
+def directory(base, parts, create=False, owned=None, trusted_parents=False):
+    fd = os.dup(base)
+    try:
+        if trusted_parents:
+            trusted_output_parent(fd)
+        for part in parts:
+            created = False
+            if create:
+                try:
+                    os.mkdir(part, 0o700, dir_fd=fd)
+                    created = True
+                except FileExistsError:
+                    pass
+            child = os.open(part, DIRECTORY_FLAGS, dir_fd=fd)
+            if created:
+                info = os.fstat(child)
+                owned.add((info.st_dev, info.st_ino))
+            os.close(fd)
+            fd = child
+            if trusted_parents:
+                trusted_output_parent(fd)
+        yield fd
+    finally:
+        os.close(fd)
+
+def extract_files(tar, members, target, report=True):
+    target = os.path.abspath(target)
+    parts = PurePosixPath(target).parts[1:]
+    if not parts:
+        fail('Output must be a new directory')
+    base = os.open('/', DIRECTORY_FLAGS)
+    files_written = links_skipped = 0
+    owned = set()
+    try:
+        # Pin each ancestor and refuse symlinks, including in the user output path.
+        with directory(base, parts[:-1], trusted_parents=True) as parent:
+            fd = None
+            complete = False
+            try:
+                os.mkdir(parts[-1], 0o700, dir_fd=parent)  # Atomic refusal if it exists.
+                opened = os.open(parts[-1], DIRECTORY_FLAGS, dir_fd=parent)
+                try:
+                    identity = os.fstat(opened)
+                    if identity.st_uid != os.geteuid() or stat.S_IMODE(identity.st_mode) != 0o700:
+                        fail('Output directory must be owned by the current user with mode 0700')
+                    fd = opened  # Only a trusted private root may be written to or cleaned.
+                finally:
+                    if fd is None:
+                        os.close(opened)
+                for name, member in members.items():
+                    if member.issym() or member.islnk():
+                        links_skipped += 1
+                        continue
+                    path = PurePosixPath(name).parts
+                    if member.isdir():
+                        with directory(fd, path, create=True, owned=owned):
+                            pass
+                        continue
+                    with directory(fd, path[:-1], create=True, owned=owned) as destination:
+                        file_fd = os.open(path[-1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                          0o600, dir_fd=destination)
+                        info = os.fstat(file_fd)
+                        owned.add((info.st_dev, info.st_ino))
+                        with os.fdopen(file_fd, 'wb') as out, tar.extractfile(member) as source:
+                            shutil.copyfileobj(source, out, 1024 * 1024)
+                    files_written += 1
+                with directory(base, parts) as current_fd:
+                    current = os.fstat(current_fd)
+                if (current.st_dev, current.st_ino) != (identity.st_dev, identity.st_ino):
+                    fail('Output directory changed during extraction')
+                complete = True
+            finally:
+                if fd is not None:
+                    try:
+                        if not complete:
+                            # Clean through the pinned private root, never a replaced output path.
+                            for _, dirs, files, child_fd in os.fwalk('.', topdown=False, follow_symlinks=False, dir_fd=fd):
+                                for name in files:
+                                    info = os.stat(name, dir_fd=child_fd, follow_symlinks=False)
+                                    if (info.st_dev, info.st_ino) in owned:
+                                        os.unlink(name, dir_fd=child_fd)
+                                for name in dirs:
+                                    info = os.stat(name, dir_fd=child_fd, follow_symlinks=False)
+                                    if (info.st_dev, info.st_ino) not in owned:
+                                        continue
+                                    if stat.S_ISLNK(info.st_mode):
+                                        os.unlink(name, dir_fd=child_fd)
+                                    else:
+                                        try:
+                                            os.rmdir(name, dir_fd=child_fd)
+                                        except OSError as exc:
+                                            if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+                                                raise
+                            current = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
+                            if (current.st_dev, current.st_ino) == (identity.st_dev, identity.st_ino):
+                                os.rmdir(parts[-1], dir_fd=parent)
+                    finally:
+                        os.close(fd)
+    finally:
+        os.close(base)
+    if report:
+        print('Extracted data: ' + target)
+        print('Files: ' + str(files_written))
+        print('Skipped links: ' + str(links_skipped))
+        print('WARNING: Data contains secrets and private keys; keep it private.')
+
+if mode in ('extract', 'client-db'):
+    def interrupted(signum, frame):
+        raise InterruptedError('Recovery extraction interrupted')
+    signal.signal(signal.SIGTERM, interrupted)
+    signal.signal(signal.SIGINT, interrupted)
+try:
+    with open(archive, 'rb') as raw, gzip.GzipFile(fileobj=raw) as compressed, \
+            tarfile.open(fileobj=compressed, mode='r:') as tar:
+        agh_tree = '/opt/AdGuardHome'.lstrip('/')
+        agh_helper = '/usr/local/lib/3x-ui-pro/managed-adguard.sh'.lstrip('/')
+        agh_snippet = '/etc/nginx/snippets/x-ui-auto-optional/adguard.conf'.lstrip('/')
+        if mode != 'extract':
+            metadata = tar.getmember('meta.json')
+            if not metadata.isfile() or metadata.size > 16384:
+                fail('Invalid metadata file')
+            meta = json.load(tar.extractfile(metadata))
+            if isinstance(meta, dict) and type(meta.get('format_version')) is int and meta['format_version'] == 2:
+                fail('Legacy backup format 2 is not supported by this release. Restore it with the matching older x-ui-backup version.')
+            if not isinstance(meta, dict):
+                fail('Metadata must be an object')
+            if type(meta.get('adguard_home')) is not bool:
+                fail('Missing boolean adguard_home metadata')
+            if 'service_states' in meta:
+                states = meta['service_states']
+                services = {'x-ui', 'nginx', 'mtr-backend', 'certbot.timer'}
+                if meta['adguard_home']: services.add('AdGuardHome')
+                if not isinstance(states, dict) or set(states) != services:
+                    fail('Invalid service-state metadata: expected managed services only')
+                for state in states.values():
+                    if (not isinstance(state, dict) or set(state) != {'active', 'enabled'} or
+                        state['active'] not in ('active', 'inactive', 'failed') or type(state['enabled']) is not bool):
+                        fail('Invalid service-state metadata: expected active/inactive/failed and boolean enabled')
+            if meta['adguard_home']:
+                version = meta.get('adguard_version')
+                if (not isinstance(version, str) or not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+', version) or
+                        tuple(map(int, version[1:].split('.'))) < (0, 107, 79) or
+                        meta.get('adguard_arch') not in ('amd64', 'arm64') or meta['adguard_arch'] != meta.get('arch')):
+                    fail('Invalid AdGuard Home release metadata')
+                required += ['files/' + p for p in (agh_tree, agh_tree + '/AdGuardHome', agh_tree + '/AdGuardHome.yaml', agh_tree + '/managed.json', agh_helper, agh_snippet)]
+                if version != 'v0.107.79':
+                    required += ['files/' + agh_tree + '/AdGuardHome.sig', 'files/' + agh_tree + '/AdGuardHome-public.gpg']
+        members = {}
+        for member in tar:
+            name = clean(member.name)
+            if mode != 'extract' and not meta['adguard_home'] and (name == 'files/' + agh_tree or name.startswith('files/' + agh_tree + '/') or name in ('files/' + agh_helper, 'files/' + agh_snippet)):
+                fail('AdGuard Home state prohibited when metadata is false')
+            if name.startswith('files/' + agh_tree + '/') and not (member.isfile() or member.isdir()):
+                fail('AdGuard Home tree cannot contain archive links')
+            if name in ('files/' + agh_helper, 'files/' + agh_snippet) and not member.isfile():
+                fail('AdGuard Home helper/snippet must be regular files')
+            if name == 'files/etc/systemd/system/AdGuardHome.service':
+                fail('AdGuard Home service must be recreated, not archived')
+            if name in members or not permitted(name, member.isdir()):
+                fail('Unexpected or duplicate archive member')
+            if name.startswith('files/') and name[6:] in files and not member.isfile():
+                fail('Managed files must be regular files')
+            if name.startswith('files/') and name[6:] in trees and not member.isdir():
+                fail('Managed trees must be directories')
+            if not (member.isdir() or member.isfile() or member.issym() or member.islnk()):
+                fail('Special files are not allowed in backups')
+            members[name] = member
+        for name, member in members.items():
+            for parent in PurePosixPath(name).parents:
+                other = members.get(str(parent))
+                if other and not other.isdir():
+                    fail('Archive member traverses a non-directory')
+            if member.issym():
+                if not name.startswith('files/') or name[6:] in allowed:
+                    fail('Managed roots must not be symbolic links')
+                if any(ord(c) < 32 for c in member.linkname):
+                    fail('Unsafe symbolic link')
+                target = posixpath.normpath(posixpath.join('/' + posixpath.dirname(name[6:]), member.linkname))
+                if not (managed(target.lstrip('/')) or target.startswith('/usr/share/nginx/modules-available/')
+                        or target.startswith('/usr/lib/nginx/modules/')):
+                    fail('Symbolic link points outside managed state')
+            if member.islnk():
+                target = members.get(clean(member.linkname))
+                if not target or not target.isfile():
+                    fail('Invalid hard link')
+        if mode in ('extract', 'client-db'):
+            # tar stops at its end marker; still validate the entire gzip stream/CRC.
+            while compressed.read(1024 * 1024):
+                pass
+        if mode == 'extract':
+            extract_files(tar, members, output)
+        else:
+            for name in ['meta.json', *required]:
+                if name not in members:
+                    fail('Archive is missing required managed state')
+                if name in required and not (members[name].isdir() if name[6:] in trees else members[name].isfile()):
+                    fail('Required managed state has the wrong file type')
+            for name in ('meta.json', db_member):
+                if not members[name].isfile():
+                    fail('Metadata and DB must be regular files')
+            xray_prefix = 'files/' + xray_dir.lstrip('/') + '/xray-linux-'
+            if not any(name.startswith(xray_prefix) and member.isfile() and member.mode & 0o111
+                       for name, member in members.items()):
+                fail('Archive is missing the Xray executable')
+            if members['meta.json'].size > 16384:
+                fail('Unexpected metadata size')
+            meta = json.load(tar.extractfile(members['meta.json']))
+            if not isinstance(meta, dict):
+                fail('Metadata must be an object')
+            keys = ('created', 'hostname', 'os_id', 'os_version', 'arch', 'x_ui_version', 'xray_version', 'source_ipv4')
+            if type(meta.get('format_version')) is not int or meta['format_version'] != 3:
+                fail('Unsupported backup format; expected format_version=3')
+            if any(not isinstance(meta.get(k), str) for k in keys):
+                fail('Incomplete backup metadata')
+            if meta['source_ipv4']:
+                ipaddress.IPv4Address(meta['source_ipv4'])
+            if mode == 'client-db':
+                selected = {db_member: members[db_member]}
+                wal = db_member + '-wal'
+                if wal in members:
+                    if not members[wal].isfile():
+                        fail('SQLite WAL must be a regular file')
+                    selected[wal] = members[wal]
+                # SQLite rebuilds the shared-memory index in private staging.
+                extract_files(tar, selected, output, report=False)
+            elif mode == 'inspect':
+                # JSON encoding escapes all terminal control characters. No private fields.
+                print(json.dumps({key: meta[key] for key in (
+                    'format_version','os_id','os_version','arch','created','x_ui_version',
+                    'xray_version','adguard_home','service_states') if key in meta}, ensure_ascii=True))
+except (ValueError, OSError, EOFError, tarfile.TarError, KeyError, UnicodeError) as exc:
+    label = 'Recovery extraction failed' if mode == 'extract' else 'Invalid or unsafe backup archive'
+    # Parsing errors can include private archive values.
+    detail = type(exc).__name__ if mode == 'client-db' and not isinstance(exc, ArchiveError) else str(exc)
+    print('[FAIL] ' + label + ': ' + detail, file=sys.stderr)
+    sys.exit(1)
+PY
+}
+
+current_ipv4() {
+    local candidate octet valid=1
+    candidate=$(ip -4 route get 8.8.8.8 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="src") {print $(i+1); exit}}') || candidate=
+    if [[ ! "$candidate" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+        candidate=$(curl -4fsS --connect-timeout 5 --max-time 10 https://ipv4.icanhazip.com 2>/dev/null) || candidate=
+    fi
+    [[ "$candidate" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+    for octet in ${candidate//./ }; do
+        (( 10#$octet <= 255 )) || valid=0
+    done
+    (( valid )) || return 1
+    printf '%s\n' "$candidate"
+}
+
+# The existing nginx tree is portable except for neighbors of our DoT fragment.
+copy_nginx_without_dot_dir() {
+    # Match cp -a for local rollback snapshots, including permission metadata.
+    local -a attributes=(--acls --xattrs '--xattrs-include=*' --selinux)
+    mkdir -p -- "$2" &&
+        tar -C "$1" "${attributes[@]}" --anchored --exclude='./stream-dot.d' -cf - . |
+        tar -C "$2" "${attributes[@]}" -xpf -
+}
+
+copy_nginx_tree() {
+    local source=$1 target=$2 relative=stream-dot.d/adguard-dot.conf
+    if [[ ! -e "$source/stream-dot.d" && ! -L "$source/stream-dot.d" ]]; then
+        cp -aT -- "$source" "$target"
+        return
+    fi
+    copy_nginx_without_dot_dir "$source" "$target" || return 1
+    if [[ -d "$source/stream-dot.d" && ! -L "$source/stream-dot.d" ]]; then
+        mkdir -m 0755 -- "$target/stream-dot.d" || return 1
+        if [[ -f "$source/$relative" && ! -L "$source/$relative" ]]; then
+            cp -a -- "$source/$relative" "$target/$relative" || return 1
+        fi
+    fi
+}
+
+collect_path() {
+    local path=$1
+    if [[ -e "$path" || -L "$path" ]]; then
+        mkdir -p "$STAGING/files$(dirname "$path")"
+        if [[ "$path" == /etc/nginx ]]; then
+            copy_nginx_tree "$path" "$STAGING/files$path"
+        else
+            cp -a -- "$path" "$STAGING/files$path"
+        fi
+    fi
+}
+
+save_backup_services() {
+    local service state enabled status records=()
+    for service in x-ui nginx mtr-backend certbot.timer AdGuardHome; do
+        [[ "$service" != AdGuardHome || "$ADGUARD_HOME" == true ]] || continue
+        state=$(systemctl is-active "$service") || :
+        case "$state" in active|inactive|failed) ;; *) die "Unknown initial $service state." ;; esac
+        if systemctl is-enabled --quiet "$service"; then enabled=true;
+        else
+            status=$?
+            (( status == 1 )) || die "Cannot determine whether $service is enabled."
+            enabled=false
+        fi
+        records+=("$service" "$state" "$enabled")
+    done
+    BACKUP_SERVICE_STATES=$(python3 - "${records[@]}" <<'PY'
+import json, sys
+args = sys.argv[1:]
+print(json.dumps({args[i]: dict(active=args[i+1], enabled=args[i+2]=='true') for i in range(0,len(args),3)}))
+PY
+    ) || die 'Cannot save initial service states.'
+}
+
+write_metadata() {
+    local source_ip xui_version xray_version xray
+    source_ip=$(current_ipv4) || { source_ip=; warn 'Cannot detect source IPv4; diagnostics IP migration will be skipped.'; }
+    xui_version=$(/usr/local/x-ui/x-ui -v 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1) || xui_version=unknown
+    xray_version=unknown
+    for xray in "$XRAY_DIR"/xray-linux-*; do
+        [[ -x "$xray" ]] || continue
+        xray_version=$("$xray" version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1) || xray_version=unknown
+        break
+    done
+    python3 - "$STAGING/meta.json" "$OS_ID" "$OS_VERSION" "$ARCH" "$xui_version" "$xray_version" "$source_ip" "$ADGUARD_HOME" "$AGH_ARCH" "$BACKUP_SERVICE_STATES" "${AGH_RUNNING_VERSION:-v0.107.79}" <<'PY'
+import datetime, json, socket, sys
+path, os_id, os_version, arch, x_ui, xray, ipv4, agh, agh_arch, services, agh_version = sys.argv[1:]
+with open(path, 'w') as out:
+    json.dump(dict(format_version=3, created=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                   hostname=socket.gethostname(), os_id=os_id, os_version=os_version, arch=arch,
+                   x_ui_version=x_ui, xray_version=xray, source_ipv4=ipv4, adguard_home=(agh == "true"),
+                   service_states=json.loads(services),
+                   **(dict(adguard_version=agh_version, adguard_arch=agh_arch) if agh == "true" else {})), out, indent=2)
+    out.write('\n')
+PY
+}
+
+twpm_empty_acme_tree() (
+    local directory=$1 child
+    local -a entries
+    shopt -s dotglob nullglob
+    for child in .well-known acme-challenge ''; do
+        [[ -d "$directory" && ! -L "$directory" && -r "$directory" && -x "$directory" ]] || return 1
+        entries=("$directory"/*)
+        (( ${#entries[@]} )) || return 0
+        [[ -n "$child" && ${#entries[@]} == 1 && "${entries[0]}" == "$directory/$child" ]] || return 1
+        directory+="/$child"
+    done
+)
+
+# Read-only. Returns 0 when TWPM/Telemt traces exist, 1 when none, 2 when nginx cannot be inspected.
+telemt_present() {
+    local path status acme_root=/var/lib/telemt-web-manager-acme
+    for path in /etc/telemt /var/lib/telemt /var/lib/telemt-web-manager /var/www/telemt-web-manager /usr/local/bin/telemt \
+        /etc/systemd/system/telemt.service /etc/systemd/system/telemt.service.d \
+        /usr/lib/systemd/system/telemt.service /lib/systemd/system/telemt.service \
+        /etc/nginx/conf.d/telemt-web-manager.conf /etc/nginx/conf.d/telemt-web-manager-acme.conf \
+        /etc/nginx/stream-sni.d/telemt-web-manager.conf /etc/nginx/stream-upstreams.d/telemt-web-manager.conf \
+        /etc/letsencrypt/renewal-hooks/deploy/telemt-web-manager; do
+        [[ ! -e "$path" && ! -L "$path" ]] || return 0
+    done
+    if [[ -e "$acme_root" || -L "$acme_root" ]]; then
+        twpm_empty_acme_tree "$acme_root" || return 0
+    fi
+    # A retained certificate still needs the TWPM challenge location in nginx.
+    for path in /etc/letsencrypt/renewal/*.conf; do
+        if [[ -f "$path" ]] &&
+           grep -Eq -- "=[[:space:]]*[\"']?$acme_root/?([[:space:]\"',#]|$)" "$path"; then return 0; fi
+    done
+    if systemctl cat telemt.service >/dev/null 2>&1 || systemctl is-active --quiet telemt.service; then
+        return 0
+    fi
+    if [[ -d /etc/nginx ]]; then
+        if grep -rqsEi 'twm_frontend|twpm_web_backend|telemt-web-manager|127[.]0[.]0[.]1:7444' /etc/nginx; then
+            return 0
+        else
+            status=$?
+            (( status == 1 )) || return 2
+        fi
+    fi
+    return 1
+}
+
+preflight_target_telemt() {
+    # Read-only, before even package bootstrap: replacing nginx cannot preserve
+    # a separate Telemt lifecycle. Partial/ambiguous installations also refuse.
+    local status=0
+    telemt_present || status=$?
+    case $status in
+        0) die_block $'На сервере найден Telegram Web Proxy Manager (TWPM). Восстановление заменяет настройки nginx, и его работа нарушилась бы. Удалите его вручную: в главном меню 3X-UI откройте Telegram Web Proxy Manager, выберите «Удалить Telegram-прокси» и на вопрос про сертификат ответьте y (удалить). Затем повторите восстановление. После восстановления переустановите TWPM. После новой установки TWPM ссылка подключения изменится. На данный момент на сервере ничего не изменено.' $'Telegram Web Proxy Manager (TWPM) was found on this server. Restore replaces the nginx configuration and would break it. Remove it manually: in the 3X-UI main menu open Telegram Web Proxy Manager, choose "Uninstall Telegram proxy" and answer y when asked whether to delete the certificate. Then run Restore again. After Restore, install TWPM again. The connection link will change after TWPM is installed again. Nothing has been changed on the server so far.' ;;
+        1) ;;
+        *) die 'Cannot inspect target nginx for Telemt; restore refused.' ;;
+    esac
+}
+
+exclude_staged_telemt() {
+    # TWPM is foreign software: exclude its files by name and its Certbot
+    # lineage by the vhost server_name. Never compare its generated bytes.
+    local status=0
+    python3 - "$STAGING/files" /etc/nginx /etc/letsencrypt /root/cert "${1:-restore}" <<'PYTELEMT' || status=$?
+import os, pathlib, re, shutil, sys
+root, nginx, certroot, panelcert, mode = sys.argv[1:]
+root = pathlib.Path(root)
+def staged(path):
+    return root / path.lstrip('/')
+def live(path):
+    return '/' + str(path.relative_to(root))
+def read(path):
+    try:
+        return path.read_text(errors='replace')
+    except OSError as error:
+        sys.exit(f'[FAIL] Cannot read {live(path)} in private staging: {error.strerror}')
+def remove(path):
+    if not path.parent.resolve().is_relative_to(root.resolve()):
+        sys.exit(f'[FAIL] Cannot remove {live(path)}: staged parent is a symlink outside private staging. Live state was not changed.')
+    try:
+        if path.is_dir() and not path.is_symlink(): shutil.rmtree(path)
+        elif os.path.lexists(path): path.unlink()
+        else: return False
+    except OSError as error:
+        sys.exit(f'[FAIL] Cannot remove {live(path)} from private staging: {error.strerror}')
+    return True
+ng, certs = staged(nginx), staged(certroot)
+stream = ng/'stream-enabled/stream.conf'
+if stream.is_file() and re.search(r'# telemt-web-manager|twm_frontend', read(stream)):
+    sys.exit(11)  # the bash side prints the refusal block for Backup or Restore
+vhost = ng/'conf.d/telemt-web-manager.conf'
+files = (vhost, ng/'conf.d/telemt-web-manager-acme.conf', ng/'stream-sni.d/telemt-web-manager.conf',
+         ng/'stream-upstreams.d/telemt-web-manager.conf', certs/'renewal-hooks/deploy/telemt-web-manager')
+if not any(os.path.lexists(path) for path in files):
+    sys.exit(0)
+names = set(re.findall(r'\bserver_name\s+([a-z0-9.-]+)\s*;', read(vhost))) if vhost.is_file() else set()
+host = names.pop() if len(names) == 1 else None
+if host and not all(re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', label) for label in host.split('.')):
+    host = None
+lineage = ()
+if not host:
+    print(f'[WARN] Cannot determine the TWPM domain from {live(vhost)}; its Certbot lineage stays in the archive.', file=sys.stderr)
+else:
+    hooks = [certs/'renewal-hooks/deploy'/name for name in ('3x-ui-auto-nginx', '3x-ui-auto-nginx-vision')]
+    word = re.compile(r'(?<![A-Za-z0-9_.-])' + re.escape(host) + r'(?![A-Za-z0-9_.-])')
+    def mentions(path):
+        try: return word.search(path.read_text(errors='replace'))
+        except OSError: return False
+    others = (pathlib.Path(base)/name for base, _, names in os.walk(ng) for name in names)
+    if (os.path.lexists(staged(panelcert)/host) or any(hook.is_file() and word.search(read(hook)) for hook in hooks) or
+            any(p.is_file() and not p.is_symlink() and p not in files and mentions(p) for p in others)):
+        print(f'[WARN] TWPM domain {host} is also used outside TWPM; its Certbot lineage stays in the archive.', file=sys.stderr)
+    else:
+        lineage = (certs/'renewal'/(host + '.conf'), certs/'live'/host, certs/'archive'/host)
+removed = [path for path in (*files, *lineage) if remove(path)]
+if removed:
+    print('[OK] Telemt integration excluded from private staging')
+PYTELEMT
+    # Exit code 11: the old TWPM layout in the live state (Backup) or in the archive (Restore).
+    # The caller's ERR trap prints the failing stage after the block.
+    if (( status == 11 )) && [[ ${1:-restore} == restore ]]; then
+        refusal_block $'Архив создан, когда на сервере был Telegram Web Proxy Manager (TWPM), подключённый по старой схеме (старая версия). Такой архив не восстанавливается. На исходном сервере удалите TWPM: в главном меню 3X-UI откройте Telegram Web Proxy Manager, выберите «Удалить Telegram-прокси» и на вопрос про сертификат ответьте y. Затем сделайте на нём новый Backup и восстановите этот новый архив. После этого TWPM можно установить заново, ссылка подключения изменится. Восстановление не выполнялось, данные на сервере не изменены.' 'This archive was created while Telegram Web Proxy Manager (TWPM) was connected using an old layout (old version). Such an archive cannot be restored. On the original server remove TWPM: in the 3X-UI main menu open Telegram Web Proxy Manager, choose "Uninstall Telegram proxy" and answer y when asked whether to delete the certificate. Then create a new Backup there and restore that new archive. After that you can install TWPM again; the connection link will change. Nothing was restored and the server data was not changed.'
+    elif (( status == 11 )); then
+        refusal_block $'Telegram Web Proxy Manager (TWPM) подключён по старой схеме (старая версия), Backup с ней не поддерживается. Удалите его (в главном меню 3X-UI откройте Telegram Web Proxy Manager, «Удалить Telegram-прокси», на вопрос про сертификат ответьте y), затем установите TWPM заново и повторите Backup. Если это сообщение появится снова, оставьте TWPM удалённым: Backup работает только без него. Ссылка подключения после новой установки изменится. На данный момент на сервере ничего не изменено.' $'Telegram Web Proxy Manager (TWPM) is connected using an old layout (old version) that Backup does not support. Remove it (3X-UI main menu, Telegram Web Proxy Manager, "Uninstall Telegram proxy", answer y to the certificate question), then install TWPM again and repeat Backup. If this message appears again, leave TWPM uninstalled: Backup works only without it. The connection link will change after TWPM is installed again. Nothing has been changed on the server so far.'
+    fi
+    return "$status"
+}
+
+cmd_backup() {
+    stage 'Backup preflight'
+    host_identity
+    for path in "${REQUIRED_PATHS[@]}"; do
+        [[ -e "$path" ]] || die "Required managed path is missing: $path"
+    done
+    command -v python3 >/dev/null && command -v sqlite3 >/dev/null || die 'Backup requires python3 and sqlite3.'
+    load_adguard_backup_state
+    save_backup_services
+    pause_certbot_timer
+    prepare_store backup
+    local estimate available path initial_state existing=()
+    for path in "${RUNTIME_PATHS[@]}" "${TREE_PATHS[@]}" "${EXTRA_PATHS[@]}"; do
+        [[ ! -e "$path" && ! -L "$path" ]] || existing+=("$path")
+    done
+    estimate=$(du -skc -- "${existing[@]}" | tail -n1 | awk '{print $1}')
+    available=$(df -Pk "$BACKUP_STORE" | awk 'NR==2 {print $4}')
+    (( available >= estimate * 2 + 102400 )) || die 'Insufficient space for private staging and archive.'
+    initial_state=$(systemctl is-active x-ui) || :
+    case "$initial_state" in
+        active)
+            RESUME_XUI=1
+            systemctl stop x-ui || die 'Cannot stop x-ui for a consistent snapshot.'
+            ;;
+        inactive|failed) ;;
+        *) die 'x-ui is in a transitional or unknown state; retry when it is active or inactive.' ;;
+    esac
+    ok "Initial x-ui state: $initial_state"
+    stage 'Collecting consistent runtime snapshot'
+    quick_check "$DB"
+    for path in "${RUNTIME_PATHS[@]}"; do collect_path "$path"; done
+    if (( RESUME_XUI )); then
+        systemctl start x-ui && systemctl is-active --quiet x-ui || die 'Cannot return x-ui to its original active state.'
+        RESUME_XUI=0
+        ok 'x-ui returned to its original active state'
+    else
+        ok 'x-ui remains inactive'
+    fi
+    if [[ "$ADGUARD_HOME" == true ]]; then
+        initial_state=$(systemctl is-active AdGuardHome) || :
+        case "$initial_state" in
+            active) RESUME_AGH=1; systemctl stop AdGuardHome || die 'Cannot stop AdGuard Home for snapshot.' ;;
+            inactive|failed) ;;
+            *) die 'AdGuard Home service state is transitional or unknown.' ;;
+        esac
+        systemctl is-active --quiet AdGuardHome && die 'AdGuard Home is still running; snapshot refused.'
+    fi
+    stage 'Collecting managed configuration and web content'
+    for path in "${TREE_PATHS[@]}" "${EXTRA_PATHS[@]}"; do collect_path "$path"; done
+    if (( RESUME_AGH )); then
+        systemctl start AdGuardHome && systemctl is-active --quiet AdGuardHome || die 'Cannot recover AdGuard Home after snapshot.'
+        RESUME_AGH=0
+    fi
+    exclude_staged_telemt backup
+    write_metadata
+    stage 'Compressing and verifying archive'
+    local name="x-ui-backup-$(date -u +%Y%m%d-%H%M%S)-${STAGING##*-}.tar.gz"
+    OUTPUT="$BACKUP_STORE/.$name.partial"
+    tar -czf "$OUTPUT" -C "$STAGING" meta.json files
+    chown root:root "$OUTPUT"
+    chmod 0600 "$OUTPUT"
+    validate_archive "$OUTPUT"
+    resume_certbot_timer || die 'Cannot restore certbot.timer after snapshot.'
+    mv -- "$OUTPUT" "$BACKUP_STORE/$name"
+    OUTPUT="$BACKUP_STORE/$name"
+    BACKUP_FINISHED=1
+    ok 'Archive integrity and required members verified'
+    printf '\nBackup completed successfully.\n  File: %s\n  Size: %s\n' "$OUTPUT" "$(du -h "$OUTPUT" | cut -f1)"
+    warn 'Backup contains secrets and is stored on this VPS. Copy it securely off-host for disaster recovery.'
+    if [[ ${BACKUP_JSON:-0} == 1 ]]; then
+        stage 'Writing Backup JSON result; verified archive retained on output failure'
+        python3 - "$OUTPUT" <<'PYRESULT' >&3
+import json, sys
+print(json.dumps({'status':'success','archive':sys.argv[1]}))
+PYRESULT
+    fi
+}
+
+check_compatibility() {
+    python3 - "$STAGING/meta.json" "$OS_ID" "$OS_VERSION" "$ARCH" <<'PY'
+import json, sys
+with open(sys.argv[1]) as f:
+    meta = json.load(f)
+if [meta['os_id'], meta['os_version'], meta['arch']] != sys.argv[2:]:
+    print('[FAIL] Restore requires the same OS ID, VERSION_ID and architecture.', file=sys.stderr)
+    sys.exit(1)
+PY
+    ok "Backup format 3; OS $OS_ID $OS_VERSION; architecture $ARCH"
+}
+
+replace_nginx_state() {
+    local source=$1 target=/etc/nginx relative=stream-dot.d/adguard-dot.conf
+    local dot_dir="$target/stream-dot.d"
+    if [[ ! -e "$dot_dir" && ! -L "$dot_dir" ]]; then
+        rm -rf -- "$target" || return 1
+        if [[ -d "$source" ]]; then cp -aT -- "$source" "$target" || return 1; fi
+        return 0
+    fi
+    # Leave the directory and its foreign entries in place on the target.
+    if [[ -f "$source/$relative" && ( ! -d "$dot_dir" || -L "$dot_dir" ) ]]; then
+        warn 'Cannot restore adguard-dot.conf in the existing /etc/nginx/stream-dot.d path.'
+        return 1
+    fi
+    find "$target" -mindepth 1 -maxdepth 1 ! -name stream-dot.d -exec rm -rf -- {} + || return 1
+    if [[ -d "$source" ]]; then copy_nginx_without_dot_dir "$source" "$target" || return 1; fi
+    if [[ -d "$dot_dir" && ! -L "$dot_dir" ]]; then
+        if [[ -f "$source/$relative" ]]; then
+            cp -aT --remove-destination -- "$source/$relative" "$target/$relative" || return 1
+        elif [[ -f "$target/$relative" && ! -L "$target/$relative" ]]; then
+            rm -f -- "$target/$relative" || return 1
+        fi
+        if [[ ${2:-} == rollback && ! -d "$source/stream-dot.d" ]]; then
+            # A failed clean Restore may have created the directory.
+            rmdir --ignore-fail-on-non-empty -- "$dot_dir" || return 1
+        fi
+    fi
+}
+
+replace_managed_state() {
+    local path source
+    for path in "${RUNTIME_PATHS[@]}" "${TREE_PATHS[@]}" /var/www/diagnostics; do
+        source="$STAGING/files$path"
+        if [[ "$path" == /etc/letsencrypt ]]; then
+            restore_project_certificates "$source"
+            continue
+        fi
+        if [[ "$path" == /etc/nginx ]]; then
+            replace_nginx_state "$source" || die 'Cannot restore nginx configuration.'
+            continue
+        fi
+        rm -rf -- "$path"
+        mkdir -p "$(dirname "$path")"
+        if [[ -e "$source" ]]; then cp -a -- "$source" "$path"; fi
+    done
+    for path in "${EXTRA_PATHS[@]:0:2}"; do
+        mkdir -p "$(dirname "$path")"
+        rm -f -- "$path"
+        cp -a -- "$STAGING/files$path" "$path"
+    done
+    if [[ -f "$STAGING/files$SYSCTL_FILE" ]]; then
+        mkdir -p "$(dirname "$SYSCTL_FILE")"
+        install -o root -g root -m 0644 "$STAGING/files$SYSCTL_FILE" "$SYSCTL_FILE"
+        snapshot_restore_sysctl || die 'Cannot save current managed sysctl values.'
+        sysctl -p "$SYSCTL_FILE" || die 'Cannot apply managed sysctl file.'
+    fi
+}
+
+check_retained_target_lineage() {
+    local name=$1
+    shift
+    # Only installed, private history can extend ownership from current hooks.
+    # Archive metadata is never authority over an existing target lineage.
+    python3 - "$name" /etc/x-ui/auto-nginx-managed.json /etc/letsencrypt "$@" <<'PYRETAINED' || return 1
+import hashlib, json, re, stat, sys
+from pathlib import Path
+from cryptography import x509
+from cryptography.hazmat.primitives import serialization
+try:
+    name, manifest, certroot, *current = sys.argv[1:]
+    manifest, certroot = Path(manifest), Path(certroot)
+    def owned(path, directory=False, private=False):
+        info = path.lstat()
+        if (info.st_uid != 0 or info.st_mode & 0o022 or
+                not (stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)) or
+                (not directory and (info.st_nlink != 1 or info.st_size > 2_000_000)) or
+                (private and (info.st_gid != 0 or stat.S_IMODE(info.st_mode) != 0o600))):
+            raise ValueError('Unsafe ownership evidence')
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result: raise ValueError('Duplicate manifest key')
+            result[key] = value
+        return result
+    def hostname(value):
+        return (isinstance(value, str) and len(value) <= 253 and '.' in value and all(
+            re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', part) for part in value.split('.')))
+    for path in (manifest.parent.parent, manifest.parent, certroot,
+                 certroot/'live', certroot/'archive', certroot/'renewal',
+                 certroot/'live'/name, certroot/'archive'/name):
+        owned(path, directory=True)
+    owned(manifest, private=True)
+    data = json.loads(manifest.read_text(), object_pairs_hook=unique)
+    reference = data.get('source_ref', '')
+    history = data.get('retained_domains')
+    if (type(data.get('format')) is not int or data['format'] != 1 or data.get('layout') != 'nginx-stream-v1' or
+            not isinstance(reference, str) or not re.fullmatch(r'[a-f0-9]{40}', reference) or
+            not (data.get('installed_by') in ('source@'+reference, 'legacy-v2.1.7-layout') or
+                 (type(data.get('update_contract')) is int and data['update_contract'] == 1 and
+                  isinstance(data.get('installed_by'), str) and re.fullmatch(r'source@[0-9a-f]{40}', data['installed_by']))) or
+            not isinstance(data.get('domain_change_source'), str) or
+            not re.fullmatch(r'[a-f0-9]{40}', data['domain_change_source']) or
+            len(current) not in (2, 3) or len(set(current)) != len(current) or not all(map(hostname, current)) or
+            data.get('domains') != dict(panel=current[0], reality=current[1], vision=current[2] if len(current)==3 else None) or
+            not isinstance(history, dict) or name not in history or
+            not all(hostname(key) and isinstance(value, str) and re.fullmatch(r'[a-f0-9]{64}', value) for key, value in history.items())):
+        raise ValueError('Unconfirmed retained domain history')
+    renewal = certroot/'renewal'/(name+'.conf')
+    owned(renewal)
+    if hashlib.sha256(renewal.read_bytes()).hexdigest() != history[name]:
+        raise ValueError('Retained renewal configuration changed')
+    paths = []
+    for stem in ('fullchain', 'privkey'):
+        live = certroot/'live'/name/(stem+'.pem')
+        if not live.is_symlink() or live.lstat().st_uid != 0:
+            raise ValueError('Unexpected retained certificate link')
+        target = live.resolve(strict=True)
+        if target.parent != certroot/'archive'/name or not re.fullmatch(stem+r'[0-9]+\.pem', target.name):
+            raise ValueError('Retained certificate link escaped its archive')
+        owned(target)
+        paths.append(target)
+    cert = x509.load_pem_x509_certificate(paths[0].read_bytes())
+    key = serialization.load_pem_private_key(paths[1].read_bytes(), password=None)
+    public = lambda value: value.public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+    if public(cert.public_key()) != public(key.public_key()):
+        raise ValueError('Retained certificate/key mismatch')
+except (OSError, ValueError, TypeError, KeyError, AttributeError):
+    sys.exit('[FAIL] Retained target certificate ownership could not be verified.')
+PYRETAINED
+    check_webroot_lineage "$name"
+}
+
+preflight_target_certbot_ownership() {
+    local hook domains name vision
+    local -a owned=() incoming
+    hook=/etc/letsencrypt/renewal-hooks/deploy/3x-ui-auto-nginx
+    if [[ -e "$hook" || -L "$hook" ]]; then
+        [[ -f "$hook" && ! -L "$hook" && "$(stat -c '%u:%g:%a' "$hook")" == '0:0:755' ]] || die 'Unowned target project deploy-hook.'
+        domains=$(restored_certificate_domains "$hook") || die 'Unowned target project deploy-hook.'
+        mapfile -t owned <<< "$domains"
+    fi
+    hook=/etc/letsencrypt/renewal-hooks/deploy/3x-ui-auto-nginx-vision
+    if [[ -e "$hook" || -L "$hook" ]]; then
+        [[ "$(stat -c '%u:%g:%a' "$hook")" == '0:0:755' ]] || die 'Unowned target Vision hook.'
+        vision=$(restored_vision_domain "$hook") || die 'Unowned target Vision hook.'
+        owned+=("$vision")
+    fi
+    domains=$(restored_certificate_domains "$STAGING/files/etc/letsencrypt/renewal-hooks/deploy/3x-ui-auto-nginx") || return 1
+    mapfile -t incoming <<< "$domains"
+    vision=$(restored_vision_domain "$STAGING/files/etc/letsencrypt/renewal-hooks/deploy/3x-ui-auto-nginx-vision") || return 1
+    [[ -z "$vision" ]] || incoming+=("$vision")
+    for name in "${incoming[@]}"; do
+        if [[ -e "/etc/letsencrypt/live/$name" || -L "/etc/letsencrypt/live/$name" ||
+              -e "/etc/letsencrypt/archive/$name" || -e "/etc/letsencrypt/renewal/$name.conf" ]]; then
+            if [[ " ${owned[*]} " != *" $name "* ]]; then
+                check_retained_target_lineage "$name" "${owned[@]}" || die "Target Certbot lineage has no project ownership: $name"
+            fi
+        fi
+    done
+}
+
+project_certbot_accounts() {
+    # Certbot AccountFileStorage uses <server netloc+path>/<account id> and
+    # exactly these three JSON files. Import only accounts referenced by renewal.
+    python3 - "$1" /etc/letsencrypt "${@:2}" <<'PYACCOUNTS'
+import json, pathlib, re, sys
+from urllib.parse import urlsplit
+from configobj import ConfigObj
+source, target = map(pathlib.Path, sys.argv[1:3])
+selected = set()
+for name in sys.argv[3:]:
+    params = ConfigObj(str(source/'renewal'/(name+'.conf')), file_error=True)['renewalparams']
+    account = params.get('account')
+    if not account:
+        continue  # Historical archives may omit an explicit account reference.
+    server = urlsplit(params.get('server', 'https://acme-v02.api.letsencrypt.org/directory'))
+    if (not re.fullmatch(r'[a-f0-9]{32}', account) or server.scheme != 'https' or not server.hostname
+            or server.username or server.password or server.query or server.fragment
+            or not re.fullmatch(r'[A-Za-z0-9.:[\]-]+', server.netloc)
+            or not re.fullmatch(r'/[A-Za-z0-9_./-]*', server.path)
+            or any(p in ('.','..') for p in server.path.split('/'))):
+        raise ValueError('Invalid managed Certbot account reference')
+    base = pathlib.Path('accounts') / (server.netloc+server.path) / account
+    for filename in ('meta.json','private_key.json','regr.json'):
+        relative = base / filename
+        for tree in (source,target):
+            current = tree
+            for part in relative.parts:
+                current /= part
+                if current.is_symlink():
+                    raise ValueError('Symlinked Certbot account path refused')
+        saved, existing = source/relative, target/relative
+        if not saved.is_file() or not isinstance(json.loads(saved.read_text()), dict):
+            raise ValueError('Missing/invalid managed Certbot account JSON')
+        if existing.exists() and (not existing.is_file() or existing.read_bytes()!=saved.read_bytes()):
+            raise ValueError('Conflicting target Certbot account metadata preserved')
+        selected.add(str(relative))
+for relative in sorted(selected):
+    print(relative)
+PYACCOUNTS
+}
+
+restore_project_certificates() {
+    local source=$1 domains vision name kind file accounts
+    local -a names
+    [[ ! -L /etc/letsencrypt ]] || die 'Refusing symlinked target Certbot tree.'
+    domains=$(restored_certificate_domains "$source/renewal-hooks/deploy/3x-ui-auto-nginx") || die 'Invalid project domains.'
+    mapfile -t names <<< "$domains"
+    vision=$(restored_vision_domain "$source/renewal-hooks/deploy/3x-ui-auto-nginx-vision") || die 'Invalid Vision declaration.'
+    [[ -z "$vision" ]] || names+=("$vision")
+    accounts=$(project_certbot_accounts "$source" "${names[@]}") || die 'Invalid/conflicting managed Certbot account metadata.'
+    # Replace only declared project lineages. Foreign target lineages/options/hooks win.
+    mkdir -p /etc/letsencrypt
+    for name in "${names[@]}"; do
+        for kind in live archive renewal; do
+            [[ ! -L "/etc/letsencrypt/$kind" ]] || die 'Refusing symlinked target Certbot directory.'
+            if [[ "$kind" == renewal ]]; then
+                rm -f -- "/etc/letsencrypt/$kind/$name.conf"
+            else
+                rm -rf -- "/etc/letsencrypt/$kind/$name"
+            fi
+        done
+    done
+    [[ ! -L /etc/letsencrypt/renewal-hooks && ! -L /etc/letsencrypt/renewal-hooks/deploy ]] || die 'Refusing symlinked target deploy directory.'
+    rm -f /etc/letsencrypt/renewal-hooks/deploy/3x-ui-auto-nginx
+    rm -f /etc/letsencrypt/renewal-hooks/deploy/3x-ui-auto-nginx-vision
+    for name in "${names[@]}"; do
+        mkdir -p "/etc/letsencrypt/live/$name" "/etc/letsencrypt/archive/$name" /etc/letsencrypt/renewal
+        cp -a -- "$source/renewal/$name.conf" "/etc/letsencrypt/renewal/$name.conf" || die 'Cannot restore project renewal configuration.'
+        for file in cert.pem chain.pem fullchain.pem privkey.pem; do
+            if [[ -e "$source/live/$name/$file" || -L "$source/live/$name/$file" ]]; then
+                cp -a -- "$source/live/$name/$file" "/etc/letsencrypt/live/$name/$file" || die 'Cannot restore project certificate link.'
+            fi
+        done
+        for file in "$source/archive/$name/"*.pem; do
+            [[ -e "$file" ]] || continue
+            [[ ! -L "$file" && -f "$file" && "${file##*/}" =~ ^(cert|chain|fullchain|privkey)[0-9]+\.pem$ ]] || continue
+            cp -a -- "$file" "/etc/letsencrypt/archive/$name/" || die 'Cannot restore project certificate version.'
+        done
+    done
+    mkdir -p /etc/letsencrypt/renewal-hooks/deploy
+    for name in 3x-ui-auto-nginx 3x-ui-auto-nginx-vision; do
+        [[ -f "$source/renewal-hooks/deploy/$name" ]] || continue
+        if [[ "$name" == 3x-ui-auto-nginx-vision ]]; then
+            install -m 0755 <(render_vision_hook "$vision") "/etc/letsencrypt/renewal-hooks/deploy/$name" || die 'Cannot restore verified Vision hook.'
+        else
+            install -m 0755 <(render_certificate_hook "${names[0]}" "${names[1]}") "/etc/letsencrypt/renewal-hooks/deploy/$name" || die 'Cannot restore verified project hook.'
+        fi
+    done
+    while IFS= read -r file; do
+        [[ -n "$file" ]] || continue
+        [[ -e "/etc/letsencrypt/$file" ]] && continue
+        mkdir -p -- "/etc/letsencrypt/${file%/*}" || die 'Cannot prepare account metadata directory.'
+        chmod 0700 -- "/etc/letsencrypt/${file%/*}"
+        cp -a -- "$source/$file" "/etc/letsencrypt/$file" && chmod 0600 -- "/etc/letsencrypt/$file" || die 'Cannot restore managed account metadata.'
+    done <<< "$accounts"
+}
+
+repair_panel_certificates() {
+    local certificate domain
+    certificate=$(sqlite3 "$DB" "SELECT value FROM settings WHERE key='webCertFile';")
+    if [[ "$certificate" =~ ^/root/cert/([^/]+)/ ]]; then
+        domain=${BASH_REMATCH[1]}
+        [[ "$domain" != . && "$domain" != .. ]] || die 'Invalid panel certificate domain.'
+        if [[ -d "/etc/letsencrypt/live/$domain" ]]; then
+            mkdir -p "/root/cert/$domain"
+            chmod 0755 /root/cert "/root/cert/$domain"
+            for name in fullchain.pem privkey.pem; do
+                if [[ ! -e "/root/cert/$domain/$name" ]]; then
+                    ln -sfn "/etc/letsencrypt/live/$domain/$name" "/root/cert/$domain/$name"
+                fi
+            done
+        fi
+    fi
+}
+
+prepare_mtr_backend() {
+    local binary
+    if ! id mtr-backend >/dev/null 2>&1; then
+        useradd --system --no-create-home --shell /usr/sbin/nologin mtr-backend
+    fi
+    chmod 0755 /usr/local/lib/3x-ui-pro /usr/local/lib/3x-ui-pro/mtr-backend.py
+    for binary in mtr mtr-packet; do
+        if command -v "$binary" >/dev/null; then
+            if ! setcap cap_net_raw+ep "$(command -v "$binary")" 2>/dev/null; then
+                warn "Could not set CAP_NET_RAW file capability on $binary; mtr-backend uses systemd AmbientCapabilities."
+            fi
+        fi
+    done
+}
+
+create_diagnostics_testfiles() {
+    local directory=/var/www/diagnostics/testfiles
+    mkdir -p "$directory"
+    dd if=/dev/zero of="$directory/test-15k.bin" bs=1024 count=15 status=none
+    dd if=/dev/zero of="$directory/test-17k.bin" bs=1024 count=17 status=none
+    dd if=/dev/zero of="$directory/test-100m.bin" bs=1048576 count=100 status=none
+    dd if=/dev/zero of="$directory/test-1g.bin" bs=1048576 count=1024 status=none
+    rm -f "$directory/test-512m.bin"
+    chmod 0755 "$directory"
+    chown -R www-data:www-data "$directory"
+}
+
+regenerate_diagnostics() {
+    local current source
+    create_diagnostics_testfiles
+    source=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["source_ipv4"])' "$STAGING/meta.json")
+    if current=$(current_ipv4); then
+        if [[ -n "$source" && "$source" != "$current" ]]; then
+            python3 - /var/www/diagnostics/index.html "$source" "$current" <<'PY'
+import re, sys
+path, old, new = sys.argv[1:]
+with open(path) as f:
+    html = f.read()
+pattern = r'(<(?:span|code)\b[^>]*\bid=[\'"]server-ip(?:-step)?[\'"][^>]*>)([^<]*)(</(?:span|code)>)'
+updated = re.sub(pattern, lambda m: m[1] + (new if m[2] == old else m[2]) + m[3], html)
+if updated == html:
+    print('[WARN] Diagnostics IP display was not recognized; saved display left unchanged.', file=sys.stderr)
+else:
+    with open(path, 'w') as f:
+        f.write(updated)
+PY
+            warn 'Source VPS IP differs from current VPS IP. Point DNS to the new VPS separately.'
+        elif [[ -z "$source" ]]; then
+            warn 'Backup has no source IPv4; saved diagnostics display left unchanged.'
+        fi
+    else
+        warn 'Cannot detect current IPv4; saved diagnostics display left unchanged.'
+    fi
+    chmod 0755 /var/www/diagnostics
+    chown -R www-data:www-data /var/www/diagnostics /var/www/html /var/www/subpage
+}
+
+prepare_acme_webroot() {
+    install -d -o root -g root -m 0755 /var/www/acme /var/www/acme/.well-known /var/www/acme/.well-known/acme-challenge
+}
+
+
+remove_legacy_certbot_cron() {
+    command -v crontab >/dev/null || return 0
+    local directory
+    directory=$(mktemp -d) || return 1
+    if ! LC_ALL=C crontab -l > "$directory/current" 2> "$directory/error"; then
+        if grep -qi 'no crontab for' "$directory/error"; then rm -rf "$directory"; return 0; fi
+        rm -rf "$directory"; return 1
+    fi
+    if grep -Fxq -- "$LEGACY_CERTBOT_CRON" "$directory/current"; then
+        awk -v legacy="$LEGACY_CERTBOT_CRON" '$0 != legacy' "$directory/current" > "$directory/new" || { rm -rf "$directory"; return 1; }
+        if [[ -n "$ROLLBACK_DIR" ]]; then
+            cp -- "$directory/current" "$ROLLBACK_DIR/cron.before" &&
+                cp -- "$directory/new" "$ROLLBACK_DIR/cron.after" &&
+                touch "$ROLLBACK_DIR/cron.changed" || { rm -rf "$directory"; return 1; }
+        fi
+        crontab - < "$directory/new" && crontab -l > "$directory/verified" &&
+            cmp -s "$directory/new" "$directory/verified" || { rm -rf "$directory"; return 1; }
+    fi
+    rm -rf "$directory"
+}
+
+check_no_legacy_certbot_cron() {
+    command -v crontab >/dev/null || return 0
+    local directory
+    directory=$(mktemp -d) || return 1
+    if ! LC_ALL=C crontab -l > "$directory/current" 2> "$directory/error"; then
+        if grep -qi 'no crontab for' "$directory/error"; then rm -rf "$directory"; return 0; fi
+        rm -rf "$directory"; return 1
+    fi
+    if grep -Fxq -- "$LEGACY_CERTBOT_CRON" "$directory/current"; then rm -rf "$directory"; return 1; fi
+    rm -rf "$directory"
+}
+
+check_webroot_lineage() {
+    python3 - "$1" <<'PY'
+import sys
+from pathlib import Path
+from configobj import ConfigObj, ConfigObjError
+from cryptography import x509
+try:
+    domain = sys.argv[1]
+    live = Path('/etc/letsencrypt/live') / domain
+    conf = Path('/etc/letsencrypt/renewal') / (domain + '.conf')
+    cfg = ConfigObj(str(conf), encoding='utf-8', file_error=True)
+    params = cfg['renewalparams']
+    if params.get('authenticator') != 'webroot':
+        raise ValueError('authenticator must be webroot')
+    for name in ('fullchain', 'privkey'):
+        path = live / (name + '.pem')
+        if cfg.get(name) != str(path) or not path.is_file() or not path.stat().st_size:
+            raise ValueError('missing or unexpected certificate/key path')
+    cert = x509.load_pem_x509_certificate((live / 'fullchain.pem').read_bytes())
+    names = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value.get_values_for_type(x509.DNSName)
+    if set(names) != {domain}:
+        raise ValueError('expected a separate exact-domain lineage')
+    mapping = params.get('webroot_map', {})
+    roots = params.get('webroot_path', [])
+    if isinstance(roots, str):
+        roots = [roots]
+    effective = mapping.get(domain) if domain in mapping else (roots[-1] if roots else None)
+    if effective != '/var/www/acme':
+        raise ValueError('unexpected persisted webroot')
+    if any(params.get(key) for key in ('pre_hook', 'post_hook', 'renew_hook', 'deploy_hook')):
+        raise ValueError('unexpected per-lineage hooks; use the project deploy directory hook')
+except (OSError, ValueError, KeyError, ConfigObjError, x509.ExtensionNotFound) as exc:
+    print('[FAIL] Invalid webroot renewal lineage: ' + str(exc), file=sys.stderr)
+    sys.exit(1)
+PY
+}
+
+check_acme_http() {
+    local domain=$1 reality_domain=$2 token body code failed=0
+    token=$(openssl rand -hex 16) || return 1
+    printf '%s' "$token" > "/var/www/acme/.well-known/acme-challenge/$token" || { rm -f "/var/www/acme/.well-known/acme-challenge/$token"; return 1; }
+    chmod 0644 "/var/www/acme/.well-known/acme-challenge/$token" || { rm -f "/var/www/acme/.well-known/acme-challenge/$token"; return 1; }
+    local d
+    for d in "$domain" "$reality_domain"; do
+        body=$(curl --noproxy '*' -fsS --connect-timeout 5 --max-time 10 -H "Host: $d" \
+            "http://127.0.0.1/.well-known/acme-challenge/$token") || failed=1
+        [[ "$body" == "$token" ]] || failed=1
+        code=$(curl --noproxy '*' -sS --connect-timeout 5 --max-time 10 -o /dev/null -w '%{http_code} %{redirect_url}' \
+            -H "Host: $d" http://127.0.0.1/) || failed=1
+        [[ "$code" == "301 https://$d/" ]] || failed=1
+    done
+    rm -f "/var/www/acme/.well-known/acme-challenge/$token" || return 1
+    (( ! failed ))
+}
+
+check_certificate_renewal() {
+    local domain=$1 reality_domain=$2 hook=/etc/letsencrypt/renewal-hooks/deploy/3x-ui-auto-nginx
+    check_webroot_lineage "$domain" && check_webroot_lineage "$reality_domain" || return 1
+    [[ -f "$hook" && ! -L "$hook" && -x "$hook" && "$(stat -c '%u:%g:%a' "$hook")" == '0:0:755' ]] || return 1
+    bash -n "$hook" || return 1
+    # Verify restored/generated hook domains without executing arbitrary hook code.
+    python3 - "$hook" "$domain" "$reality_domain" <<'PY'
+import shlex, sys
+values = {}
+for line in open(sys.argv[1]):
+    for key in ('PANEL_DOMAIN', 'REALITY_DOMAIN'):
+        if line.startswith(key + '='):
+            parts = shlex.split(line.strip())
+            if len(parts) == 1:
+                values[key] = parts[0].split('=', 1)[1]
+if [values.get('PANEL_DOMAIN'), values.get('REALITY_DOMAIN')] != sys.argv[2:]:
+    sys.exit('Deploy hook domains do not match this installation')
+PY
+    [[ $? == 0 ]] || return 1
+    systemctl is-enabled --quiet certbot.timer && systemctl is-active --quiet certbot.timer || return 1
+    check_no_legacy_certbot_cron && nginx -t && check_acme_http "$domain" "$reality_domain"
+}
+
+restore_dot_firewall() {
+    local rules line action log_command delete_commands='' blocked=0 limited=0
+    # Adding a rule with identical selectors can replace the administrator's action.
+    local exact='^ufw (deny|reject|limit)( log(-all)?)? 853/tcp( comment .*)?$'
+    rules=$(LC_ALL=C ufw show added) || die 'Cannot read existing UFW rules for 853/tcp.'
+    while IFS= read -r line; do
+        [[ "$line" =~ $exact ]] || continue
+        action=${BASH_REMATCH[1]} log_command=${BASH_REMATCH[2]}
+        delete_commands+="${delete_commands:+; }ufw delete ${action}${log_command} 853/tcp"
+        if [[ "$action" == limit ]]; then limited=1; else blocked=1; fi
+    done <<< "$rules"
+    if [[ -z "$delete_commands" ]]; then
+        ufw allow 853/tcp || die 'Cannot restore the DoT firewall rule for 853/tcp.'
+        return
+    fi
+    if [[ ${XUI_RESTORE_LANG:-en} == ru ]]; then
+        RESTORE_DOT_WARNING='DoT восстановлен.'
+        if (( blocked )); then
+            RESTORE_DOT_WARNING+=' Порт 853/tcp закрыт правилом файрвола администратора, поэтому снаружи DoT не заработает.'
+        fi
+        if (( limited )); then
+            RESTORE_DOT_WARNING+=' Правило limit для 853/tcp блокирует адрес, который слишком часто подключается. Телефоны с частным DNS могут переподключаться часто и попадать под это ограничение.'
+        fi
+        RESTORE_DOT_WARNING+=" Проверьте правила командой ufw status numbered. Чтобы снять ограничение, удалите нужное правило ($delete_commands) и выполните ufw allow 853/tcp."
+    else
+        RESTORE_DOT_WARNING='DoT was restored.'
+        if (( blocked )); then
+            RESTORE_DOT_WARNING+=' The administrator’s firewall rule blocks 853/tcp, so DoT will be unavailable from outside.'
+        fi
+        if (( limited )); then
+            RESTORE_DOT_WARNING+=' The limit rule on 853/tcp blocks addresses that connect too often. Phones using Private DNS may reconnect frequently and hit this limit.'
+        fi
+        RESTORE_DOT_WARNING+=" Check your rules with ufw status numbered. To remove the restriction, delete the applicable rule ($delete_commands) and run ufw allow 853/tcp."
+    fi
+}
+
+snapshot_restore_firewall() {
+    local path status
+    status=$(LC_ALL=C ufw status) || return 1
+    case "$status" in
+        'Status: active'*) printf 'active\n' > "$ROLLBACK_DIR/ufw.state" ;;
+        'Status: inactive'*) printf 'inactive\n' > "$ROLLBACK_DIR/ufw.state" ;;
+        *) return 1 ;;
+    esac || return 1
+    mkdir "$ROLLBACK_DIR/ufw" || return 1
+    for path in /etc/ufw/user.rules /etc/ufw/user6.rules; do
+        if [[ -e "$path" || -L "$path" ]]; then cp -a -- "$path" "$ROLLBACK_DIR/ufw/" || return 1; fi
+    done
+    touch "$ROLLBACK_DIR/ufw.changed"
+}
+
+recover_restore_firewall() {
+    [[ -f "$ROLLBACK_DIR/ufw.changed" ]] || return 0
+    local path saved status expected failed=0
+    for path in /etc/ufw/user.rules /etc/ufw/user6.rules; do
+        saved="$ROLLBACK_DIR/ufw/${path##*/}"
+        if [[ -e "$saved" || -L "$saved" ]]; then
+            cp -aT -- "$saved" "$path" && cmp -s "$saved" "$path" &&
+                [[ "$(stat -c '%u:%g:%a' "$saved")" == "$(stat -c '%u:%g:%a' "$path")" ]] || failed=1
+        else
+            rm -f -- "$path" || failed=1
+        fi
+    done
+    (( ! failed )) || return 1
+    expected=$(cat "$ROLLBACK_DIR/ufw.state") || return 1
+    case "$expected" in active) ufw reload || return 1 ;; inactive) ;; *) return 1 ;; esac
+    status=$(LC_ALL=C ufw status) || return 1
+    [[ "$status" == "Status: $expected"* ]]
+}
+
+restore_firewall() {
+    snapshot_restore_firewall || die 'Cannot save current UFW rules/state.'
+    for rule in 80/tcp 443/tcp 443/udp; do ufw allow "$rule"; done
+    local awg status
+    awg=$(sqlite3 "$DB" "SELECT count(*) FROM inbounds WHERE protocol='amneziawg' AND tag='inbound-8443-udp' AND port=8443 AND enable=1 AND listen='0.0.0.0';") || die 'Cannot read restored AmneziaWG firewall state.'
+    if [[ "$awg" == 1 ]]; then ufw allow 8443/udp || die 'Cannot restore AmneziaWG firewall rule.'; fi
+    if [[ -f /etc/nginx/stream-dot.d/adguard-dot.conf && ! -L /etc/nginx/stream-dot.d/adguard-dot.conf &&
+          ! -L /etc/nginx/stream-dot.d ]]; then
+        restore_dot_firewall
+    fi
+    status=$(LC_ALL=C ufw status) || die 'Cannot read UFW status.'
+    if ! grep -q '^Status: active$' <<< "$status"; then
+        warn 'UFW is inactive; application rules added without enabling the firewall.'
+    fi
+}
+
+restored_certificate_domains() {
+    local hook=${1:-/etc/letsencrypt/renewal-hooks/deploy/3x-ui-auto-nginx} values mode
+    [[ -f "$hook" && ! -L "$hook" ]] || return 1
+    values=$(python3 - "$hook" <<'PYDOM'
+import shlex, sys
+values = {}
+for line in open(sys.argv[1]):
+    for key in ('PANEL_DOMAIN', 'REALITY_DOMAIN'):
+        if line.startswith(key + '='):
+            parts = shlex.split(line.strip())
+            if len(parts) == 1:
+                values[key] = parts[0].split('=', 1)[1]
+names = [values.get('PANEL_DOMAIN'), values.get('REALITY_DOMAIN')]
+if any(not name or '/' in name or any(c.isspace() for c in name) for name in names) or names[0] == names[1]:
+    sys.exit('Missing or ambiguous project domains in deploy hook')
+print('\n'.join(names))
+PYDOM
+    ) || return 1
+    local -a names
+    mapfile -t names <<< "$values"
+    for mode in current previous legacy; do
+        if cmp -s "$hook" <(render_certificate_hook "${names[0]}" "${names[1]}" "$mode"); then
+            printf '%s\n' "$values"
+            return 0
+        fi
+    done
+    return 1
+}
+
+restored_vision_domain() {
+    local hook=${1:-/etc/letsencrypt/renewal-hooks/deploy/3x-ui-auto-nginx-vision} value
+    [[ -e "$hook" || -L "$hook" ]] || return 0
+    [[ -f "$hook" && ! -L "$hook" ]] || return 1
+    value=$(python3 - "$hook" <<'PYVISION'
+import re, shlex, sys
+values=[]
+for line in open(sys.argv[1]):
+    if line.startswith('VISION_DOMAIN='):
+        parts=shlex.split(line.strip())
+        if len(parts)!=1: sys.exit('Invalid Vision hook domain')
+        values.append(parts[0].split('=',1)[1])
+if len(values)!=1 or len(values[0])>253 or '.' not in values[0] or not all(
+    re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', label) for label in values[0].split('.')):
+    sys.exit('Missing/ambiguous Vision hook domain')
+print(values[0])
+PYVISION
+    ) || return 1
+    cmp -s "$hook" <(render_vision_hook "$value") ||
+        cmp -s "$hook" <(render_vision_hook "$value" previous) ||
+        cmp -s "$hook" <(render_vision_hook "$value" legacy) || return 1
+    printf '%s\n' "$value"
+}
+
+check_vision_renewal() {
+    local vision
+    vision=$(restored_vision_domain) || return 1
+    [[ -n "$vision" ]] || return 0
+    check_webroot_lineage "$vision" || return 1
+    [[ "$(stat -c '%u:%g:%a' /etc/letsencrypt/renewal-hooks/deploy/3x-ui-auto-nginx-vision)" == '0:0:755' ]] || return 1
+    curl -q -fsS --noproxy '*' --http1.1 --resolve "$vision:443:127.0.0.1" \
+        --connect-timeout 5 --max-time 20 "https://$vision/" >/dev/null
+}
+
+render_vision_hook() {
+    printf '#!/usr/bin/env bash\nset -Eeuo pipefail\nVISION_DOMAIN=%q\n' "$1"
+    cat <<'VISIONHOOK'
+[[ "${RENEWED_LINEAGE:-}" == "/etc/letsencrypt/live/$VISION_DOMAIN" ]] || exit 0
+VISIONHOOK
+    if [[ "${2:-current}" == current ]]; then
+        # -checkend short-circuits -checkhost; hostname mismatch alone exits zero.
+        cat <<'VISIONHOOK'
+openssl x509 -in "$RENEWED_LINEAGE/fullchain.pem" -noout -checkend 0
+openssl x509 -in "$RENEWED_LINEAGE/fullchain.pem" -noout -checkhost "$VISION_DOMAIN" |
+    grep -Fx "Hostname $VISION_DOMAIN does match certificate"
+VISIONHOOK
+    else
+        printf '%s\n' 'openssl x509 -in "$RENEWED_LINEAGE/fullchain.pem" -noout -checkend 0 -checkhost "$VISION_DOMAIN"'
+    fi
+    cat <<'VISIONHOOK'
+cert_key=$(openssl x509 -in "$RENEWED_LINEAGE/fullchain.pem" -pubkey -noout)
+private_key=$(openssl pkey -in "$RENEWED_LINEAGE/privkey.pem" -pubout)
+[[ "$cert_key" == "$private_key" ]] || exit 1
+VISIONHOOK
+    if [[ "${2:-current}" == current ]]; then
+        cat <<'VISIONHOOK'
+if systemctl is-active --quiet x-ui; then
+    systemctl try-restart x-ui
+    systemctl is-active --quiet x-ui
+fi
+VISIONHOOK
+        return
+    fi
+    # Exact historical renderings are recognized, never deployed or executed.
+    local readiness="--connect-timeout 2 --max-time 3 --retry 4 --retry-delay 1 --retry-max-time 10 --retry-all-errors"
+    [[ "${2:-}" != legacy ]] || readiness="--connect-timeout 5 --max-time 20"
+    cat <<'VISIONHOOK'
+# Xray 26.9.30 polls files hourly; ensure the deployed certificate is used now.
+systemctl restart x-ui
+systemctl is-active --quiet x-ui
+curl -q -fsS --noproxy '*' --http1.1 --resolve "$VISION_DOMAIN:443:127.0.0.1" \
+VISIONHOOK
+    printf '    %s "https://$VISION_DOMAIN/" >/dev/null\n' "$readiness"
+}
+
+# Same canonical runtime contract in installer/backup; embedded in the trusted deploy hook.
+check_xray_runtime() {
+    local attempt proc_root=${1:-/proc}
+    for attempt in {1..10}; do
+        if systemctl is-active --quiet x-ui && python3 - "$proc_root" <<'PY'
+import os, pathlib, re, subprocess, sys
+try:
+    network = subprocess.check_output(['ss', '-H', '-lntup'], text=True)
+    unix = subprocess.check_output(['ss', '-H', '-lxnp'], text=True)
+    owners = []
+    for protocol, state, address, listing in (
+        ('tcp', 'LISTEN', '127.0.0.1:8443', network),
+        ('udp', 'UNCONN', None, network),
+        ('u_str', 'LISTEN', '/dev/shm/uds2023.sock', unix),
+    ):
+        candidates = set()
+        for line in listing.splitlines():
+            fields = line.split()
+            if len(fields) < 6 or fields[0] != protocol or fields[1] != state:
+                continue
+            local = fields[4]
+            if address is not None and local != address:
+                continue
+            if address is None and local not in ('*:443', '0.0.0.0:443', '[::]:443', ':::443'):
+                continue
+            candidates.update(int(pid) for pid in re.findall(r'pid=(\d+)', line))
+        owners.append(candidates)
+    common = set.intersection(*owners)
+    managed = pathlib.Path('/usr/local/x-ui/bin').resolve()
+    for pid in common:
+        executable = pathlib.Path(os.readlink(sys.argv[1] + '/' + str(pid) + '/exe'))
+        if executable.parent == managed and re.fullmatch(r'xray-linux-[A-Za-z0-9_-]+', executable.name) and executable.is_file():
+            sys.exit(0)
+except (OSError, subprocess.CalledProcessError, ValueError):
+    pass
+sys.exit(1)
+PY
+        then return 0; fi
+        sleep 0.5
+    done
+    printf '[FAIL] Xray must own the REALITY TCP, live XHTTP Unix and Hysteria2 UDP listeners.\n' >&2
+    return 1
+}
+
+render_certificate_hook() {
+    local domain=$1 reality_domain=$2
+    if [[ "${3:-current}" == current ]]; then
+        printf '#!/usr/bin/env bash\nset -Eeuo pipefail\n'
+        printf 'PANEL_DOMAIN=%q\nREALITY_DOMAIN=%q\n' "$domain" "$reality_domain"
+        cat <<'HOOK'
+case "${RENEWED_LINEAGE:-}" in
+    "/etc/letsencrypt/live/$PANEL_DOMAIN") panel=1 ;;
+    "/etc/letsencrypt/live/$REALITY_DOMAIN") panel=0 ;;
+    *) exit 0 ;;
+esac
+if systemctl is-active --quiet nginx; then
+    nginx -t
+    systemctl reload nginx
+    systemctl is-active --quiet nginx
+fi
+if (( panel )) && systemctl is-active --quiet x-ui; then
+    systemctl try-restart x-ui
+    systemctl is-active --quiet x-ui
+fi
+HOOK
+        return
+    fi
+    # Exact historical renderings are recognized, never deployed or executed.
+    {
+        printf '#!/usr/bin/env bash\nset -Eeuo pipefail\n'
+        printf 'PANEL_DOMAIN=%q\nREALITY_DOMAIN=%q\n' "$domain" "$reality_domain"
+        if [[ "${3:-current}" != legacy ]]; then declare -f check_xray_runtime; fi
+        cat <<'HOOK'
+panel=0
+project=0
+read -r -a renewed_domains <<< "${RENEWED_DOMAINS:-}"
+for renewed in "${renewed_domains[@]}"; do
+    if [[ "$renewed" == "$PANEL_DOMAIN" ]]; then panel=1; project=1; fi
+    if [[ "$renewed" == "$REALITY_DOMAIN" ]]; then project=1; fi
+done
+case "${RENEWED_LINEAGE:-}" in
+    "/etc/letsencrypt/live/$PANEL_DOMAIN") panel=1; project=1 ;;
+    "/etc/letsencrypt/live/$REALITY_DOMAIN") project=1 ;;
+esac
+(( project )) || exit 0
+nginx -t
+systemctl reload nginx
+systemctl is-active --quiet nginx
+if (( panel )); then
+    systemctl restart x-ui
+    systemctl is-active --quiet x-ui
+fi
+HOOK
+        if [[ "${3:-current}" != legacy ]]; then
+            printf 'if (( panel )); then check_xray_runtime; fi\n'
+        fi
+    }
+}
+
+check_panel_listener() {
+    local port pid listeners attempt
+    port=$(sqlite3 "$DB" "SELECT value FROM settings WHERE key='webPort';") || return 1
+    [[ "$port" =~ ^[0-9]{1,5}$ ]] && (( 10#$port > 0 && 10#$port <= 65535 )) || return 1
+    # Type=simple becomes active before native SQLite initialization and listen.
+    # Give the panel the same 15-second startup window as Update.
+    for attempt in {1..30}; do
+        pid=$(systemctl show -p MainPID --value x-ui) || return 1
+        if [[ "$pid" =~ ^[0-9]+$ && "$pid" -gt 1 && $(readlink -f "/proc/$pid/exe") == /usr/local/x-ui/x-ui ]]; then
+            listeners=$(ss -H -ltnp "sport = :$port") || return 1
+            if python3 - "$port" "$pid" "$listeners" <<'PYPANEL'
+import re, sys
+port, pid, listeners = sys.argv[1:]
+lines = listeners.splitlines()
+valid = len(lines) == 1 and lines[0].split()[3] == '127.0.0.1:' + port
+valid = valid and set(re.findall(r'pid=(\d+)', lines[0])) == {pid}
+sys.exit(0 if valid else 1)
+PYPANEL
+            then return 0; fi
+        fi
+        sleep 0.5
+    done
+    return 1
+}
+
+check_health() {
+    local service state failed=0
+    stage 'Final checks'
+    quick_check "$DB"
+    [[ "$(sqlite3 "$DB" "SELECT value FROM settings WHERE key='webListen';")" == 127.0.0.1 ]] ||
+        die 'Restored panel backend must bind only to 127.0.0.1.'
+    if nginx -t > "$STAGING/nginx-test.log" 2>&1; then
+        ok 'nginx configuration'
+    else
+        warn 'nginx configuration check failed; inspect nginx -t.'
+        failed=1
+    fi
+    for service in x-ui nginx mtr-backend certbot.timer AdGuardHome; do
+        [[ "$service" != AdGuardHome || "$ADGUARD_HOME" == true ]] || continue
+        state=$(systemctl is-active "$service") || :
+        if [[ "${RESTORED_ACTIVE[$service]}" == active ]]; then
+            if [[ "$state" == active ]]; then ok "$service is active";
+            else printf '[FAIL] %s is not active\n' "$service" >&2; failed=1; fi
+        else
+            case "$state" in inactive|failed) ok "$service remains stopped ($state)" ;;
+                *) printf '[FAIL] Unexpected %s state: %s\n' "$service" "$state" >&2; failed=1 ;; esac
+        fi
+    done
+    if [[ "${RESTORED_ACTIVE[x-ui]}" == active ]] && ! check_panel_listener; then
+        printf '[FAIL] Restored localhost panel listener is missing or has an unexpected owner\n' >&2
+        failed=1
+    fi
+    if [[ "$ADGUARD_HOME" == true ]]; then
+        ok 'AdGuard Home existing credentials preserved'
+    fi
+    (( ! failed )) || die 'Restore failed mandatory health checks; archive is unchanged. Fix the cause and rerun restore.'
+}
+
+# Trusted static AGH contract, synchronized with assets/adguard/managed.sh by tests.
+# Embedded so restore never sources an archive-provided shell helper for preflight.
+agh_binary_hash() {
+    case "$1" in
+        amd64|x86_64) printf '%s\n' 7e247573e63ce771a5925d16ca4ca9344e6e888673244289dc302f0fdfdfbf4e ;;
+        arm64|aarch64) printf '%s\n' 64a9b6fc6269247f1973cddbf285aa6ce866d11bd29546b0f4135ba31d2283c8 ;;
+        *) return 1 ;;
+    esac
+}
+
+agh_trusted_key() {
+    local key="$AGH_DIR/AdGuardHome-public.gpg" fingerprint
+    [[ -f "$key" && ! -L "$key" ]] || return 1
+    fingerprint=$(gpg --batch --no-default-keyring --keyring "$key" --with-colons --fingerprint 2>/dev/null |
+        awk -F: '$1 == "pub" { count++ } $1 == "fpr" && !seen++ { value=$10 } END { if (count == 1) print value }') || return 1
+    [[ "$fingerprint" == "28645AC9776EC4C00BCE2AFC0FE641E7235E2EC6" ]]
+}
+
+agh_verify_binary() {
+    local expected actual
+    [[ -f "$AGH_DIR/AdGuardHome" && ! -L "$AGH_DIR/AdGuardHome" && -x "$AGH_DIR/AdGuardHome" ]] || return 1
+    expected=$(agh_binary_hash "$1") || return 1
+    actual=$(sha256sum "$AGH_DIR/AdGuardHome") || return 1
+    [[ "${actual%% *}" != "$expected" ]] || return 0
+    [[ -f "$AGH_DIR/AdGuardHome.sig" && ! -L "$AGH_DIR/AdGuardHome.sig" ]] || return 1
+    agh_trusted_key &&
+        gpgv --keyring "$AGH_DIR/AdGuardHome-public.gpg" \
+            "$AGH_DIR/AdGuardHome.sig" "$AGH_DIR/AdGuardHome" >/dev/null 2>&1
+}
+
+agh_binary() {
+    local version major minor patch baseline=79
+    agh_verify_binary "${AGH_ARCH:-$(uname -m)}" || return 1
+    version=$("$AGH_DIR/AdGuardHome" --version) || return 1
+    [[ "$version" =~ ^AdGuard\ Home,\ version\ v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] || return 1
+    major=${BASH_REMATCH[1]} minor=${BASH_REMATCH[2]} patch=${BASH_REMATCH[3]}
+    [[ "${AGH_INITIAL_VERSION:-}" != v0.107.80 ]] || baseline=80
+    (( major > 0 || minor > 107 || (minor == 107 && patch >= baseline) )) || return 1
+    AGH_RUNNING_VERSION="v${major}.${minor}.${patch}"
+}
+
+agh_config() {
+    [[ -d "$AGH_DIR" && ! -L "$AGH_DIR" && -f "$AGH_DIR/AdGuardHome.yaml" && ! -L "$AGH_DIR/AdGuardHome.yaml" &&
+       -f "$AGH_DIR/managed.json" && ! -L "$AGH_DIR/managed.json" ]] || return 1
+    local values
+    values=$(python3 - "$AGH_DIR" "${AGH_DATA_ROOT:-$AGH_DIR}" <<'PY'
+import json, pathlib, re, sys
+root = pathlib.Path(sys.argv[1])
+data_root = pathlib.Path(sys.argv[2])
+m = json.loads((root / 'managed.json').read_text())
+if not (m['version'] in ('v0.107.79', 'v0.107.80') and m['arch'] in ('amd64', 'arm64')):
+    raise ValueError('Invalid AGH version/architecture')
+enabled = m.get('updates_enabled', False)
+if type(enabled) is not bool:
+    raise ValueError('Invalid AGH native-update contract')
+if not (re.fullmatch(r'adg-[A-Za-z0-9]{12}', m['path'])):
+    raise ValueError('Invalid AGH admin prefix')
+doh_path = m.get('doh_path', 'dns-query')
+if 'doh_path' in m and (not isinstance(doh_path, str) or not re.fullmatch(r'dns-[A-Za-z0-9]{12}', doh_path)):
+    raise ValueError('Invalid AGH public DoH path')
+domain = m['domain']
+if not (isinstance(domain, str) and len(domain) <= 253 and '.' in domain):
+    raise ValueError('Invalid AGH domain')
+if not (all(re.fullmatch(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?', label) for label in domain.split('.'))):
+    raise ValueError('Invalid AGH domain labels')
+if not (type(m['web_port']) is int and type(m['dns_port']) is int):
+    raise ValueError('Invalid AGH integer ports')
+if not (10000 <= m['web_port'] <= 65535 and 10000 <= m['dns_port'] <= 65535):
+    raise ValueError('Invalid AGH high ports')
+if not (m['web_port'] != m['dns_port']):
+    raise ValueError('Invalid AGH distinct ports')
+# Read only managed scalar/list fields in the canonical YAML written by AGH.
+# Unrecognized representations fail closed; native --check-config handles YAML.
+s = (root / 'AdGuardHome.yaml').read_text()
+s = '\n'.join(line for line in s.splitlines() if not line.lstrip().startswith('#')) + '\n'
+def section(name):
+    matches = re.findall(r'^' + name + r':\s*\n((?:[ \t].*\n|\n)*)', s, re.M)
+    if len(matches) != 1:
+        raise ValueError('Invalid AGH required YAML section')
+    return matches[0]
+def indent(text):
+    widths = [len(m[1]) for m in re.finditer(r'^( +)\S', text, re.M)]
+    return ' ' * min(widths) if widths else ''
+def value(text):
+    # Bounded plain/quoted scalar forms, with optional YAML comments. Do not
+    # interpret comments inside quotes as part of a different managed path.
+    match = re.fullmatch(r"(?:'([^']*)'|\"([^\"\\]*)\"|([^#'\"]*?))(?:\s+#.*)?\s*", text.strip())
+    if match is None:
+        raise ValueError('Unsupported AGH managed scalar representation')
+    return next(part for part in match.groups() if part is not None).strip()
+def scalar(text, key):
+    matches = re.findall(r'^' + indent(text) + key + r':\s*(.*?)\s*$', text, re.M)
+    if len(matches) != 1:
+        raise ValueError('Invalid AGH unique YAML field')
+    return value(matches[0])
+def nested(text, key):
+    lines = text.splitlines(keepends=True)
+    starts = [i for i, line in enumerate(lines) if line.rstrip() == indent(text) + key + ':']
+    if len(starts) != 1:
+        raise ValueError('Invalid AGH required nested section')
+    result = []
+    for line in lines[starts[0]+1:]:
+        if line.strip() and len(line)-len(line.lstrip()) <= len(indent(text)):
+            break
+        result.append(line)
+    return ''.join(result)
+schemas = re.findall(r'^schema_version:\s*([0-9]+)\s*(?:#.*)?$', s, re.M)
+if len(schemas) != 1 or int(schemas[0]) < 34:
+    raise ValueError('Invalid AGH schema')
+http, dns, tls = section('http'), section('dns'), section('tls')
+if not (scalar(http, 'address') == '127.0.0.1:' + str(m['web_port'])):
+    raise ValueError('Invalid AGH loopback HTTP address')
+if not (scalar(dns, 'port') == str(m['dns_port'])):
+    raise ValueError('Invalid AGH DNS port')
+hosts = re.findall(r'^' + indent(dns) + r'bind_hosts:\s*\n((?: +- .*\n)+)', dns, re.M)
+if not (len(hosts) == 1 and [value(x) for x in re.findall(r'^ +- (.*)$', hosts[0], re.M)] == ['127.0.0.1']):
+    raise ValueError('Invalid AGH loopback DNS bind')
+if not (scalar(tls, 'enabled') == 'false'):
+    raise ValueError('Invalid AGH native TLS disabled')
+if scalar(nested(http, 'doh'), 'insecure_enabled') != 'true':
+    raise ValueError('Invalid AGH DoH insecure bridge')
+for part in ('querylog', 'statistics'):
+    p = section(part) if re.search(r'^' + part + ':', s, re.M) else ''
+    if p and re.search(r'^' + indent(p) + 'dir_path:', p, re.M):
+        directory = scalar(p, 'dir_path')
+        if not (not directory or pathlib.Path(directory).resolve().is_relative_to(data_root.resolve())):
+            raise ValueError('Invalid AGH managed data directory')
+for k in ('web_port', 'dns_port', 'path', 'domain', 'arch', 'version'):
+    print(m[k])
+print('yes' if enabled else 'no')
+print(doh_path)
+PY
+    ) || return 1
+    local -a fields
+    mapfile -t fields <<< "$values"
+    AGH_WEB_PORT=${fields[0]} AGH_DNS_PORT=${fields[1]} AGH_PATH=${fields[2]} AGH_DOMAIN=${fields[3]} AGH_ARCH=${fields[4]}
+    AGH_INITIAL_VERSION=${fields[5]} AGH_UPDATES_ENABLED=${fields[6]} AGH_DOH_PATH=${fields[7]}
+    agh_binary && "$AGH_DIR/AdGuardHome" -c "$AGH_DIR/AdGuardHome.yaml" -w "$AGH_DIR" --check-config
+}
+
+agh_snippet() {
+    local doh_path=${AGH_DOH_PATH:-dns-query} client_route='' exact_rewrite='' client_rewrite=''
+    local reset_ip_headers=''
+    if [[ ${1:-} != legacy && ${1:-} != pre-ip-headers ]]; then
+        reset_ip_headers=$'    proxy_set_header CF-Connecting-IP "";\n    proxy_set_header True-Client-IP "";\n'
+    fi
+    # AdGuard Home ValidateClientID: one hostname label, 1..63 bytes.
+    local client_id='[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?'
+    if [[ ${1:-} == legacy ]]; then
+        doh_path=dns-query
+    else
+        if [[ $doh_path != dns-query ]]; then
+            exact_rewrite=$'    rewrite ^ /dns-query break;\n'
+            client_rewrite='    rewrite ^ /dns-query/$agh_doh_client_id break;'$'\n'
+            client_id="(?<agh_doh_client_id>${client_id})"
+        fi
+        client_route=$'\n'$(cat <<EOFCLIENT
+location ~ "^/${doh_path}/${client_id}\$" {
+    limit_except GET POST { deny all; }
+${client_rewrite}    proxy_pass http://127.0.0.1:${AGH_WEB_PORT};
+    proxy_http_version 1.1;
+    proxy_set_header Host \$host;
+    proxy_set_header X-Real-IP \$remote_addr;
+    proxy_set_header X-Forwarded-For \$remote_addr;
+    proxy_set_header X-Forwarded-Proto https;
+${reset_ip_headers}    proxy_buffering off;
+    proxy_intercept_errors off;
+    access_log off;
+}
+EOFCLIENT
+        ) || return 1
+    fi
+    cat <<EOFNG
+# Integrated AdGuard Home (project-owned).
+location = /${doh_path} {
+    limit_except GET POST { deny all; }
+${exact_rewrite}    proxy_pass http://127.0.0.1:${AGH_WEB_PORT};
+    proxy_http_version 1.1;
+    proxy_set_header Host \$host;
+    proxy_set_header X-Real-IP \$remote_addr;
+    proxy_set_header X-Forwarded-For \$remote_addr;
+    proxy_set_header X-Forwarded-Proto https;
+${reset_ip_headers}    proxy_buffering off;
+    proxy_intercept_errors off;
+    access_log off;
+}
+location = /${AGH_PATH} { return 302 /${AGH_PATH}/; }
+location ^~ /${AGH_PATH}/ {
+    proxy_pass http://127.0.0.1:${AGH_WEB_PORT}/;
+    proxy_redirect / /${AGH_PATH}/;
+    proxy_cookie_path / /${AGH_PATH}/;
+    proxy_cookie_flags agh_session secure;
+    proxy_http_version 1.1;
+    proxy_set_header Host \$host;
+    proxy_set_header X-Real-IP \$remote_addr;
+    proxy_set_header X-Forwarded-For \$remote_addr;
+    proxy_set_header X-Forwarded-Proto https;
+${reset_ip_headers}    proxy_intercept_errors off;
+    add_header X-Robots-Tag "noindex, nofollow" always;
+}${client_route}
+EOFNG
+}
+
+preflight_staged_adguard() (
+    local AGH_VERSION=v0.107.80 AGH_DIR="$STAGING/files/opt/AdGuardHome"
+    local AGH_DATA_ROOT=/opt/AdGuardHome
+    local snippet="$STAGING/files/etc/nginx/snippets/x-ui-auto-optional/adguard.conf"
+    # Authenticate using trusted host-architecture hashes before ANY staged execution.
+    agh_verify_binary "$ARCH" ||
+        die 'Staged AdGuard Home executable SHA256 mismatch; target state was not changed.'
+    agh_config && [[ "$AGH_ARCH" == "$ARCH" ]] &&
+        [[ "$AGH_RUNNING_VERSION" == "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["adguard_version"])' "$STAGING/meta.json")" ]] ||
+        die 'Staged AdGuard Home configuration/binary contract is invalid; target state was not changed.'
+    [[ -f "$snippet" && ! -L "$snippet" ]] &&
+        { cmp -s "$snippet" <(agh_snippet) || cmp -s "$snippet" <(agh_snippet pre-ip-headers) ||
+          { [[ $AGH_DOH_PATH == dns-query ]] && cmp -s "$snippet" <(agh_snippet legacy); }; } ||
+        die 'Staged AdGuard Home nginx snippet is invalid; target state was not changed.'
+)
+
+preflight_staged_core() {
+    local domains panel reality vision hook="$STAGING/files/etc/letsencrypt/renewal-hooks/deploy/3x-ui-auto-nginx"
+    domains=$(restored_certificate_domains "$hook") || die 'Unexpected staged project deploy hook; archive code was not executed.'
+    panel=${domains%%$'\n'*} reality=${domains#*$'\n'}
+    render_certificate_hook "$panel" "$reality" > "$STAGING/current-hook"
+    vision=$(restored_vision_domain "$STAGING/files/etc/letsencrypt/renewal-hooks/deploy/3x-ui-auto-nginx-vision") || die 'Invalid staged Vision hook.'
+    python3 - "$STAGING/files" "$DB" /etc/nginx /etc/letsencrypt /root/cert /var/www \
+        "$panel" "$reality" "$STAGING/nginx-validation" "$vision" <<'PY'
+import json, os, pathlib, re, shutil, sqlite3, sys
+from configobj import ConfigObj
+from cryptography import x509
+from cryptography.hazmat.primitives import serialization
+root, dbpath, nginx, letsencrypt, certroot, webroot, panel, reality, validation, vision = sys.argv[1:]
+root, validation = pathlib.Path(root), pathlib.Path(validation)
+def staged(path, tls_reference=False):
+    # Resolve every archived symlink component without consulting live certificates.
+    if '..' in pathlib.PurePosixPath(str(path)).parts: raise ValueError('Staged path escaped private state')
+    p = root / str(path).lstrip('/')
+    for _ in range(32):
+        if tls_reference and p.is_relative_to(root / letsencrypt.lstrip('/')):
+            parts = p.relative_to(root / letsencrypt.lstrip('/')).parts
+            if len(parts) != 3 or parts[1] not in (panel, reality, *([vision] if vision else [])):
+                raise ValueError('Unowned staged Certbot TLS reference: ' + str(path))
+            # Match exactly what restore_project_certificates copies, at every link hop.
+            live = parts[0] == 'live' and parts[2] in ('cert.pem','chain.pem','fullchain.pem','privkey.pem')
+            archive = (parts[0] == 'archive' and re.fullmatch(r'(cert|chain|fullchain|privkey)[0-9]+\.pem', parts[2])
+                       and not p.is_symlink())
+            if not (live or archive):
+                raise ValueError('Non-restorable staged Certbot TLS reference: ' + str(path))
+        relative = p.relative_to(root)
+        current = root
+        for i, component in enumerate(relative.parts):
+            current /= component
+            if current.is_symlink():
+                target = os.readlink(current)
+                destination = root / target.lstrip('/') if target.startswith('/') else current.parent / target
+                p = pathlib.Path(os.path.normpath(destination.joinpath(*relative.parts[i+1:])))
+                if not p.is_relative_to(root): raise ValueError('Staged link escaped private state')
+                break
+        else:
+            if not p.is_file(): raise ValueError('Missing staged file: ' + str(path))
+            return p
+    raise ValueError('Staged link cycle')
+# The new cover layout is one exact contract. Legacy archives without these
+# objects retain their existing validation; never execute a helper from staging.
+cover_site = root / (nginx+'/sites-available/hysteria-cover.conf').lstrip('/')
+cover_enabled = root / (nginx+'/sites-enabled/hysteria-cover.conf').lstrip('/')
+stream_path = root / (nginx+'/stream-enabled/stream.conf').lstrip('/')
+stream_text = staged(nginx+'/stream-enabled/stream.conf').read_text() if os.path.lexists(stream_path) else ''
+xray_blocks = re.findall(r'\bupstream\s+xray\s*\{([^{}]*)\}', stream_text)
+cover_rows = []
+with sqlite3.connect(staged(dbpath).as_uri()+'?mode=ro',uri=True) as cover_db:
+    node = 'node_id' if any(r[1] == 'node_id' for r in cover_db.execute('PRAGMA table_info(inbounds)')) else 'NULL'
+    local_filter = ' AND (node_id IS NULL OR node_id=0)' if node == 'node_id' else ''
+    for row in cover_db.execute("SELECT listen,port,stream_settings,"+node+" FROM inbounds WHERE protocol='hysteria'"+local_filter):
+        stream_settings = json.loads(row[2])
+        if str(row[1]) == '443': cover_rows.append((row,stream_settings))
+new_cover = (cover_site.exists() or cover_site.is_symlink() or cover_enabled.exists() or cover_enabled.is_symlink() or
+             any('backup' in block for block in xray_blocks) or
+             any(s.get('hysteriaSettings',{}).get('masquerade') is not None for r,s in cover_rows))
+if new_cover:
+    if len(cover_rows) != 1 or len(xray_blocks) != 1: raise ValueError('Ambiguous staged Hysteria cover')
+    row, hs = cover_rows[0]; tls = hs.get('tlsSettings',{})
+    if (row[0] not in ('','0.0.0.0') or row[3] not in (None,0) or hs.get('hysteriaSettings',{}).get('version') != 2 or hs.get('network') != 'hysteria' or hs.get('security') != 'tls' or
+            hs.get('hysteriaSettings',{}).get('masquerade') != dict(type='proxy',url='unix:/run/3x-ui-hysteria-cover.sock',rewriteHost=False) or
+            tls.get('serverName') != reality or tls.get('rejectUnknownSni') is not True or len(tls.get('certificates',[])) != 1):
+        raise ValueError('Unknown staged Hysteria cover/TLS policy')
+    cert = tls['certificates'][0]
+    if cert.get('certificateFile') != letsencrypt+'/live/'+reality+'/fullchain.pem' or cert.get('keyFile') != letsencrypt+'/live/'+reality+'/privkey.pem':
+        raise ValueError('Unowned Hysteria REALITY certificate')
+    for key in ('certificateFile','keyFile'): staged(cert[key],tls_reference=True)
+    if ''.join(xray_blocks[0].split()) != 'server127.0.0.1:8443max_fails=0;server127.0.0.1:9443backup;':
+        raise ValueError('Unknown staged REALITY backup upstream')
+    expected_cover = '''# Managed by 3x-ui Auto Nginx: Hysteria2 cover
+server {
+    listen unix:/run/3x-ui-hysteria-cover.sock;
+    server_name %s;
+    server_tokens off;
+    absolute_redirect off;
+    autoindex off;
+    root /var/www/html/cover-reality;
+    index index.html;
+    if ($host !~* ^%s$) { return 404; }
+    location / { error_page 404 /404.html; try_files $uri $uri/ =404; }
+}
+''' % (reality,reality.replace('.',r'\.'))
+    if staged(nginx+'/sites-available/hysteria-cover.conf').read_text() != expected_cover:
+        raise ValueError('Unknown staged Hysteria static backend')
+    if not cover_enabled.is_symlink() or os.readlink(cover_enabled) != nginx+'/sites-available/hysteria-cover.conf':
+        raise ValueError('Unknown staged Hysteria activation link')
+    with sqlite3.connect(staged(dbpath).as_uri()+'?mode=ro',uri=True) as cover_db:
+        reals = [json.loads(value) for value, in cover_db.execute("SELECT stream_settings FROM inbounds WHERE protocol='vless' AND listen='127.0.0.1' AND port=8443"+local_filter)]
+    if len(reals) != 1 or reals[0].get('realitySettings',{}).get('xver') != 1:
+        raise ValueError('REALITY backup requires its known PROXY v1 fallback')
+
+for domain in (panel, reality, *([vision] if vision else [])):
+    if not re.fullmatch(r'[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?', domain):
+        raise ValueError('Invalid saved domain')
+    live = letsencrypt + '/live/' + domain
+    cfg = ConfigObj(str(staged(letsencrypt + '/renewal/' + domain + '.conf')), file_error=True, encoding='utf-8')
+    params = cfg['renewalparams']
+    for key, filename in (('fullchain','fullchain.pem'), ('privkey','privkey.pem')):
+        if cfg.get(key) != live + '/' + filename: raise ValueError('Unexpected lineage reference')
+    cert = x509.load_pem_x509_certificate(staged(live + '/fullchain.pem').read_bytes())
+    key = serialization.load_pem_private_key(staged(live + '/privkey.pem').read_bytes(), password=None)
+    public = lambda k: k.public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+    if public(cert.public_key()) != public(key.public_key()): raise ValueError('Certificate/private key mismatch')
+    names = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value.get_values_for_type(x509.DNSName)
+    if set(names) != {domain}: raise ValueError('Wrong certificate SAN')
+    roots = params.get('webroot_path', [])
+    if isinstance(roots, str): roots = [roots]
+    mapping = params.get('webroot_map', {})
+    effective = mapping.get(domain) if domain in mapping else (roots[-1] if roots else None)
+    if params.get('authenticator') != 'webroot' or effective != webroot + '/acme':
+        raise ValueError('Invalid staged webroot renewal')
+    if any(params.get(k) for k in ('pre_hook','post_hook','renew_hook','deploy_hook')):
+        raise ValueError('Unexpected per-lineage hook')
+# Vision ownership comes from the canonical hook/lineage and managed nginx, not editable inbounds/Hosts.
+site=root / (nginx+'/sites-available/vision.conf').lstrip('/')
+acme=root / (nginx+'/sites-available/vision-acme.conf').lstrip('/')
+if not vision:
+    # A user-defined remark or filename in an older archive is not ownership.
+    for path in (site,acme):
+        if path.exists() or path.is_symlink():
+            saved=staged('/'+str(path.relative_to(root)))
+            if saved.read_text().startswith('# Managed by 3x-ui Auto Nginx: Vision\n'):
+                raise ValueError('Managed Vision artifacts without trusted declaration')
+else:
+    site=staged(nginx+'/sites-available/vision.conf')
+    if staged(nginx+'/sites-enabled/vision.conf')!=site:
+        raise ValueError('Inactive or redirected Vision fallback')
+    if vision in (panel,reality): raise ValueError('Conflicting Vision domain')
+    match=re.search(r'^    listen 127\.0\.0\.1:(\d+) proxy_protocol;$',site.read_text(),re.M)
+    if not match: raise ValueError('Invalid plaintext Vision fallback')
+    fallback=int(match[1])
+    if not 1024<=fallback<=65535: raise ValueError('Invalid Vision fallback port')
+    expected_site=f"""# Managed by 3x-ui Auto Nginx: Vision
+server {{
+    listen 127.0.0.1:{fallback} proxy_protocol;
+    server_name {vision};
+    server_tokens off;
+    root {webroot}/html;
+    index index.html;
+    real_ip_header proxy_protocol;
+    set_real_ip_from 127.0.0.1;
+    if ($host != {vision}) {{ return 404; }}
+    location / {{ try_files $uri $uri/ =404; }}
+}}
+"""
+    cover_site=expected_site.replace(f'root {webroot}/html;',f'root {webroot}/html/cover-vision;').replace(
+        '    location / {','    error_page 404 /404.html;\n    location / {',1)
+    redirect_cover_site=cover_site.replace('    error_page 404 /404.html;',
+        '    absolute_redirect off;\n    error_page 404 /404.html;',1)
+    limited_cover_site=redirect_cover_site.replace(
+        'location / { try_files $uri $uri/ =404; }', 'include snippets/xui-cover-static.conf;')
+    if site.read_text() not in (expected_site,cover_site,redirect_cover_site,limited_cover_site):
+        raise ValueError('Unsafe Vision fallback site')
+    streamtext=staged(nginx+'/stream-enabled/stream.conf').read_text()
+    upstreams=re.findall(r'^upstream vision \{ server 127\.0\.0\.1:(\d+); \}$',streamtext,re.M)
+    if (streamtext.count(f'    {vision} vision;')!=1 or
+        len(upstreams)!=1 or not 1024<=int(upstreams[0])<=65535 or int(upstreams[0])==fallback):
+        raise ValueError('Vision SNI mapping mismatch')
+
+# Verify the existing runtime certificate references too, never a live-host fallback.
+with sqlite3.connect(staged(dbpath)) as db:
+    # User TLS settings need not match the seed, but referenced files must survive Restore.
+    # Never let a restored active inbound silently borrow a target-only certificate/key.
+    for protocol, stream_json in db.execute('SELECT protocol,stream_settings FROM inbounds WHERE enable=1' + local_filter):
+        stream = {} if protocol == 'amneziawg' and stream_json == '' else json.loads(stream_json)
+        if stream.get('security') == 'tls':
+            for pair in stream.get('tlsSettings',{}).get('certificates',[]):
+                for name in ('certificateFile','keyFile'):
+                    if not pair.get(name): continue
+                    staged(pair[name], tls_reference=True)
+    rows = db.execute('SELECT key,value FROM settings').fetchall()
+    settings = dict(rows)
+    for name in ('webListen','webPort','webBasePath','webCertFile','webKeyFile',
+                 'subListen','subCertFile','subKeyFile','subPort','subPath','subJsonPath'):
+        if sum(k == name for k,v in rows) != 1: raise ValueError('Missing/duplicate setting: ' + name)
+    if settings['webListen'] not in ('','127.0.0.1'): raise ValueError('Unexpected panel listen setting')
+    if settings['subListen'] != '127.0.0.1':
+        raise ValueError('Unexpected subscription listener')
+    # upstream x-ui cert sets both listeners to the same panel-domain TLS lineage.
+    for setting, filename in (('webCertFile','fullchain.pem'),('webKeyFile','privkey.pem'),
+                              ('subCertFile','fullchain.pem'),('subKeyFile','privkey.pem')):
+        expected = certroot + '/' + panel + '/' + filename
+        if settings[setting] != expected: raise ValueError('Unexpected managed TLS reference: ' + setting)
+        # Old v3 may omit compatibility links: recreate only these two known links in staging.
+        link = root / expected.lstrip('/')
+        if not link.exists() and not link.is_symlink():
+            link.parent.mkdir(parents=True, exist_ok=True)
+            link.symlink_to(letsencrypt + '/live/' + panel + '/' + filename)
+        if staged(expected).read_bytes() != staged(letsencrypt + '/live/' + panel + '/' + filename).read_bytes():
+            raise ValueError('Managed TLS reference does not match panel lineage: ' + setting)
+    port, panel_port = settings['subPort'], settings['webPort']
+    if not re.fullmatch(r'[0-9]{1,5}',panel_port) or not 1 <= int(panel_port) <= 65535:
+        raise ValueError('Invalid panel port')
+    panel_base = settings['webBasePath']
+    if not re.fullmatch(r'/(?:[A-Za-z0-9_-]+/)+',panel_base):
+        raise ValueError('Unexpected managed panel base path')
+    if not re.fullmatch(r'[0-9]{1,5}',port) or not 1 <= int(port) <= 65535 or port == panel_port:
+        raise ValueError('Invalid subscription port')
+    sub, jsonpath = settings['subPath'], settings['subJsonPath']
+    if not re.fullmatch(r'/(?:[A-Za-z0-9_-]+/)+',sub) or not re.fullmatch(r'/(?:[A-Za-z0-9_-]+/)+',jsonpath):
+        raise ValueError('Unexpected managed subscription paths')
+    # Repair only the exact old project-generated JSON URI, in the private staged DB.
+    modern_json_uri = 'https://' + panel + jsonpath
+    legacy_json_uri = modern_json_uri.rstrip('/') + '?name='
+    enabled = [v for k,v in rows if k == 'subJsonEnable']
+    if len(enabled) > 1 or (enabled and enabled[0] not in ('','true','false','True','False','TRUE','FALSE','t','f','T','F','1','0')):
+        raise ValueError('Invalid/duplicate managed JSON enable setting')
+    if sum(k == 'subJsonURI' for k,v in rows) > 1: raise ValueError('Duplicate JSON URI setting')
+    # Missing/empty enable uses upstream's false default. Never enable on the user's behalf.
+    if enabled == ['true'] and settings.get('subJsonURI') == legacy_json_uri:
+        db.execute('UPDATE settings SET value=? WHERE key=?', (modern_json_uri, 'subJsonURI'))
+    # Only the three exact installer-managed Host/inbound topologies may be migrated.
+    managed_ids = set()
+    for profile in ('reality','ws','xhttp'):
+        hosts = db.execute('SELECT inbound_id,sort_order,address,port,security FROM hosts WHERE remark=?',
+                           (profile,)).fetchall()
+        # Only exact historical Host relationships are candidates. Deleted/edited profiles
+        # are user state, not evidence that a historical repair is required.
+        hosts = [h for h in hosts if h[1:] == (0,panel,443,'same' if profile == 'reality' else 'tls')]
+        if not hosts: continue
+        for iid in {h[0] for h in hosts}:
+            inbound = db.execute('SELECT protocol,listen,port,tag,stream_settings,settings FROM inbounds WHERE id=?',
+                                 (iid,)).fetchall()
+            if not inbound: continue
+            if len(inbound) != 1: raise ValueError('Ambiguous managed VLESS inbound: ' + profile)
+            protocol, listen, number, tag, stream_json, settings_json = inbound[0]
+            stream, inbound_settings = json.loads(stream_json), json.loads(settings_json)
+            valid = protocol == 'vless' and isinstance(stream, dict) and isinstance(inbound_settings, dict)
+            if profile == 'reality':
+                valid = valid and (listen,str(number),tag,stream.get('network'),stream.get('security')) == (
+                    '127.0.0.1','8443','inbound-8443','tcp','reality')
+                valid = valid and stream.get('realitySettings',{}).get('target') == '127.0.0.1:9443'
+                valid = valid and stream.get('realitySettings',{}).get('serverNames') == [reality]
+                valid = valid and stream.get('tcpSettings',{}).get('acceptProxyProtocol') is True
+            elif profile == 'ws':
+                valid = valid and listen == '127.0.0.1' and str(number).isdigit() and 1024 <= int(number) <= 65535
+                valid = valid and tag == 'inbound-' + str(number) and stream.get('network') == 'ws' and stream.get('security') == 'none'
+                ws = stream.get('wsSettings',{})
+                valid = valid and ws.get('host') == panel and ws.get('acceptProxyProtocol') is False
+                valid = valid and isinstance(ws.get('path'),str) and bool(re.fullmatch('/'+str(number)+r'/[A-Za-z0-9]+',ws['path']))
+            else:
+                socket = '/dev/shm/uds2023.sock,0666'
+                valid = valid and (listen,str(number),tag,stream.get('network'),stream.get('security')) == (
+                    socket,'0','inbound-'+socket+':0|','xhttp','none')
+                xhttp = stream.get('xhttpSettings',{})
+                valid = valid and xhttp.get('mode') == 'stream-up' and isinstance(xhttp.get('path'),str)
+                valid = valid and bool(re.fullmatch(r'/[A-Za-z0-9]+',xhttp['path']))
+            if not valid: continue
+            encryption = inbound_settings.get('encryption','')
+            if not isinstance(encryption,str): raise ValueError('Invalid managed VLESS encryption: ' + profile)
+            if not encryption:
+                if (len(hosts)!=1 or iid in managed_ids or
+                        db.execute('SELECT count(*) FROM inbounds WHERE tag=?',(tag,)).fetchone()[0] != 1):
+                    raise ValueError('Ambiguous managed VLESS identity; staged migration refused: ' + profile)
+                inbound_settings['encryption'] = 'none'
+                db.execute('UPDATE inbounds SET settings=? WHERE id=?',(json.dumps(inbound_settings),iid))
+            managed_ids.add(iid)
+    # Only an exact old project Trojan/Host/route relationship is repaired in staging.
+    # Custom profiles and already-separated method names are left untouched.
+    shared = staged(nginx + '/snippets/includes.conf').read_text()
+    for iid, listen, number, tag, stream_json in db.execute(
+            "SELECT id,listen,port,tag,stream_settings FROM inbounds WHERE protocol='trojan'").fetchall():
+        stream = json.loads(stream_json)
+        if not isinstance(stream,dict): continue
+        grpc = stream.get('grpcSettings',{})
+        if not isinstance(grpc,dict): continue
+        service = grpc.get('serviceName','')
+        if (listen != '127.0.0.1' or not str(number).isdigit() or not 1024 <= int(number) <= 65535 or
+                tag != 'inbound-' + str(number) or stream.get('network') != 'grpc' or
+                stream.get('security') != 'none' or grpc.get('authority') != panel or
+                grpc.get('multiMode') is not False or not isinstance(service,str) or
+                not re.fullmatch('/'+str(number)+r'/[A-Za-z0-9]+',service)):
+            continue
+        hosts = db.execute('SELECT sort_order,address,port,security FROM hosts '
+                           "WHERE inbound_id=? AND remark='trojan'",(iid,)).fetchall()
+        if (0,panel,443,'tls') not in hosts: continue
+        blocks = re.findall(r'^\s*location\s+=\s+'+re.escape(service)+r'\s*\{.*?^\s*\}',shared,re.M|re.S)
+        expected = '''location = %s {
+        if ($hack = 1) { return 404; }
+        client_max_body_size 0;
+        client_body_timeout 1d;
+        grpc_read_timeout 1d;
+        grpc_socket_keepalive on;
+        grpc_set_header Host $host;
+        grpc_pass grpc://127.0.0.1:%s;
+    }''' % (service, number)
+        if not blocks or any(' '.join(b.split()) != ' '.join(expected.split()) for b in blocks):
+            continue
+        if len(blocks) != 1 or hosts.count((0,panel,443,'tls')) != 1:
+            raise ValueError('Ambiguous managed gRPC Host/route; staged migration refused')
+        if db.execute('SELECT count(*) FROM inbounds WHERE tag=?',(tag,)).fetchone()[0] != 1:
+            raise ValueError('Ambiguous managed gRPC tag; staged migration refused')
+        grpc['serviceName'] = service + '|' + service.rsplit('/',1)[1] + '-multi'
+        db.execute('UPDATE inbounds SET stream_settings=? WHERE id=?',(json.dumps(stream),iid))
+    jsonpath = jsonpath.rstrip('/')
+    expected = {sub, '= ' + sub.rstrip('/'), '~ ^' + sub + '(?<clash_sub_id>[^/]+)$',
+                '/assets','/assets/',jsonpath,jsonpath + '/'}
+    include = staged(nginx + '/snippets/includes.conf')
+    text, location, depth, seen = include.read_text(), None, 0, set()
+    for line in text.splitlines(keepends=True):
+        match = re.match(r'\s*location\s+(.+?)\s*\{',line)
+        if match:
+            if depth: raise ValueError('Nested/ambiguous managed location')
+            location = match[1]
+        proxy = re.search(r'proxy_pass (https?)://127\.0\.0\.1:' + re.escape(port) + r';',line)
+        if proxy:
+            if location not in expected or location in seen: raise ValueError('Unexpected subscription backend context')
+            if proxy[1] != 'https': raise ValueError('Subscription TLS DB requires HTTPS nginx backend')
+            seen.add(location)
+        # Installer-managed locations contain no brace-bearing literals.
+        depth += line.count('{') - line.count('}')
+        if depth == 0: location = None
+        if depth < 0: raise ValueError('Invalid managed location braces')
+    if depth: raise ValueError('Incomplete managed subscription routes')
+    if seen == expected - {'/assets','/assets/'}:
+        # New layout keeps only native root assets in the panel vhost. The
+        # subscription-prefixed HTML assets still use the unchanged shared route.
+        main = staged(nginx + '/sites-available/' + panel).read_text()
+        assets = re.findall(r'^[ \t]*location[ \t]+(/assets/?)[ \t]*\{([^{}\n]*)\}[ \t]*$',main,re.M)
+        owner = 'proxy_pass https://127.0.0.1:' + port + ';'
+        asset_route = r'\blocation\s+(?:=\s+|\^~\s+)?/assets(?:/|\s)'
+        if (len(assets) != 2 or {name for name,body in assets} != {'/assets','/assets/'} or
+                any(body.split() != owner.split() for name,body in assets) or
+                re.search(asset_route,text) or
+                re.search(asset_route,staged(nginx + '/sites-available/' + reality).read_text())):
+            raise ValueError('Unknown native subscription asset ownership')
+    elif seen != expected:
+        raise ValueError('Incomplete managed subscription routes')
+    db.execute("UPDATE settings SET value='127.0.0.1' WHERE key='webListen' AND value='' ")
+# Remove only the two exact old managed panel proxies from the staged camouflage vhost.
+# The main panel vhost and shared include are intentionally outside this migration.
+camouflage = staged(nginx + '/sites-available/' + reality)
+text = camouflage.read_text()
+for path in (panel_base, panel_base.rstrip('/')):
+    block = f'''    location {path} {{
+        proxy_redirect off;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_pass http://127.0.0.1:{panel_port};
+    }}
+'''
+    if text.count(block) > 1:
+        raise ValueError('Duplicate legacy REALITY panel location')
+    text = text.replace(block, '', 1)
+for location in re.findall(r'\blocation\s+([^{};\n]+?)\s*\{',text):
+    # A custom/mismatched panel route is not safe to guess or silently preserve.
+    if re.search(re.escape(panel_base.rstrip('/')) + r'(?:[^A-Za-z0-9_-]|$)',location):
+        raise ValueError('Unexpected REALITY panel location; staged migration refused')
+camouflage.write_text(text)
+# Private nginx representation, including absolute archived cert/module symlinks.
+validation.mkdir(mode=0o700)
+for base in (nginx, letsencrypt, certroot):
+    destination = validation / base.lstrip('/')
+    destination.parent.mkdir(parents=True,exist_ok=True)
+    shutil.copytree(root / base.lstrip('/'),destination,symlinks=True)
+bases = (nginx, letsencrypt, certroot, webroot, '/var/log/nginx')
+for p in list(validation.rglob('*')):
+    if not p.is_symlink(): continue
+    target = os.readlink(p)
+    if target.startswith('/') and any(target == b or target.startswith(b + '/') for b in bases):
+        p.unlink(); p.symlink_to(validation / target.lstrip('/'))
+    elif target.startswith('/usr/share/nginx/modules-available/'):
+        content = pathlib.Path(target).read_text(); p.unlink(); p.write_text(content)
+    elif target.startswith('/usr/lib/nginx/modules/'):
+        # Module files remain distro-owned; never load an ELF supplied in the archive.
+        pass
+blocked_resources = {}
+for p in (validation / nginx.lstrip('/')).rglob('*'):
+    if p.is_dir() or p.is_symlink(): continue
+    text = p.read_text()
+    for base in sorted(bases,key=len,reverse=True):
+        text = re.sub(re.escape(base) + r'(?=/|[\s;"\']|$)',lambda m: str(validation / base.lstrip('/')),text)
+    text = re.sub(r'(?m)^(\s*pid\s+)\S+;',lambda m: m[1] + str(validation/'nginx.pid') + ';',text)
+    # Only nginx knows which files exact/wildcard includes actually load. In this
+    # private copy, neutralize unsafe directives before nginx can open their paths.
+    # An inactive distro snippet is harmless; loading it must fail nginx -t.
+    text = re.sub(r'(?m)^\s*#.*$', '', text)
+    resources = r'''\b(include|error_log|access_log|ssl_certificate(?:_key)?|ssl_client_certificate|ssl_trusted_certificate|ssl_dhparam)\s+("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^;\s]+)'''
+    def private_resource(match):
+        directive, resource = match[1], match[2].strip('\"\'')
+        if directive == 'error_log' and resource == '/dev/null':
+            return match[0][:match.start(2)-match.start()] + 'stderr'
+        if resource in ('off', 'stderr'): return match[0]
+        if ('$' in resource or '\\' in resource or '..' in pathlib.PurePosixPath(resource).parts or
+                (resource.startswith('/') and not resource.startswith(str(validation) + '/'))):
+            marker = 'xui_untrusted_resource_' + str(len(blocked_resources))
+            archived = p.relative_to(validation / nginx.lstrip('/'))
+            blocked_resources[marker] = f'Untrusted nginx resource in {archived}: {directive} {resource} (outside private staged state)'
+            return marker
+        return match[0]
+    text = re.sub(resources, private_resource, text)
+    for module in re.findall(r'\bload_module\s+([^;]+);',text):
+        module = module.strip()
+        if not re.fullmatch(r'(?:/usr/lib/nginx/modules/|modules/)ngx_[A-Za-z0-9_]+\.so',module):
+            raise ValueError('Untrusted nginx module path')
+        text = text.replace('load_module ' + module + ';', 'load_module /usr/lib/nginx/modules/' + pathlib.Path(module).name + ';')
+    p.write_text(text)
+(validation / 'blocked-resources.json').write_text(json.dumps(blocked_resources))
+(validation / 'var/log/nginx').mkdir(parents=True,exist_ok=True)
+print('Staged TLS, renewal, panel and subscription state validated/normalized')
+PY
+    [[ $? == 0 ]] || die 'Staged core validation failed; current managed state was not changed.'
+    nginx -t -p "$STAGING/nginx-validation/" -c "$STAGING/nginx-validation/etc/nginx/nginx.conf" \
+        > "$STAGING/nginx-preflight.log" 2>&1 || {
+        cat "$STAGING/nginx-preflight.log" >&2
+        python3 - "$STAGING/nginx-validation/blocked-resources.json" "$STAGING/nginx-preflight.log" <<'PY'
+import json, pathlib, sys
+blocked = json.loads(pathlib.Path(sys.argv[1]).read_text())
+log = pathlib.Path(sys.argv[2]).read_text()
+for marker, message in blocked.items():
+    if '"' + marker + '"' in log:
+        print(message, file=sys.stderr)
+PY
+        die 'Staged nginx -t failed; current managed state was not changed.'
+    }
+    install -o root -g root -m 0755 "$STAGING/current-hook" "$hook" || die 'Cannot normalize staged project hook.'
+}
+
+load_restored_services() {
+    local records service active enabled
+    records=$(python3 - "$STAGING/meta.json" <<'PY'
+import json, sys
+meta = json.load(open(sys.argv[1]))
+services = ['x-ui', 'nginx', 'mtr-backend', 'certbot.timer']
+if meta['adguard_home']: services.append('AdGuardHome')
+for service in services:
+    state = meta['service_states'][service] if 'service_states' in meta else dict(active='active', enabled=True)
+    print(service, state['active'], int(state['enabled']))
+PY
+    ) || die 'Cannot read saved service states.'
+    while read -r service active enabled; do
+        RESTORED_ACTIVE[$service]=$active RESTORED_ENABLED[$service]=$enabled
+    done <<< "$records"
+}
+
+restore_service_states() {
+    local service status
+    for service in x-ui mtr-backend AdGuardHome nginx certbot.timer; do
+        [[ "$service" != AdGuardHome || "$ADGUARD_HOME" == true ]] || continue
+        if [[ "${RESTORED_ENABLED[$service]}" == 1 ]]; then
+            if [[ "$service" == certbot.timer && "${RESTORED_ACTIVE[$service]}" == active ]]; then
+                systemctl enable --now "$service" && systemctl is-active --quiet "$service" || die "Cannot enable and start $service."
+            else systemctl enable "$service" || die "Cannot enable $service."; fi
+            systemctl is-enabled --quiet "$service" || die "$service was not enabled."
+        else
+            systemctl disable "$service" || die "Cannot disable $service."
+            if systemctl is-enabled --quiet "$service"; then die "$service is still enabled.";
+            else status=$?; (( status == 1 )) || die "Cannot verify disabled $service."; fi
+        fi
+        if [[ "${RESTORED_ACTIVE[$service]}" == active ]]; then
+            [[ "$service" != certbot.timer || "${RESTORED_ENABLED[$service]}" != 1 ]] || continue
+            systemctl start "$service" || die "Cannot start $service."
+            systemctl is-active --quiet "$service" || die "$service is not active"
+        else
+            systemctl stop "$service" || die "Cannot leave $service stopped."
+        fi
+    done
+    RESUME_CERTBOT_TIMER=0
+}
+
+prepare_stopped_adguard_service() {
+    # Official -s install starts AGH; preserve a stopped archived service.
+    local update_flag=''
+    [[ "${AGH_UPDATES_ENABLED:-no}" == yes ]] || update_flag=" --no-check-update"
+    install -o root -g root -m 0644 /dev/stdin /etc/systemd/system/AdGuardHome.service <<EOF || return 1
+[Unit]
+Description=AdGuard Home: Network-level blocker
+ConditionFileIsExecutable=${AGH_DIR}/AdGuardHome
+After=syslog.target network-online.target
+[Service]
+StartLimitInterval=5
+StartLimitBurst=10
+ExecStart=${AGH_DIR}/AdGuardHome -c ${AGH_DIR}/AdGuardHome.yaml -w ${AGH_DIR}${update_flag} -s run
+WorkingDirectory=${AGH_DIR}
+StandardOutput=journal
+StandardError=journal
+Restart=always
+RestartSec=10
+EnvironmentFile=-/etc/sysconfig/AdGuardHome
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload && agh_unit
+}
+
+save_restore_services() {
+    local service state
+    for service in x-ui nginx mtr-backend AdGuardHome certbot.timer; do
+        state=$(systemctl is-active "$service") || :
+        case "$state" in active|inactive|failed) OLD_ACTIVE[$service]=$state ;; *) die "Unknown original $service state." ;; esac
+        if systemctl is-enabled --quiet "$service"; then OLD_ENABLED[$service]=1; else OLD_ENABLED[$service]=0; fi
+    done
+    RESTORE_RECOVERY=1
+}
+
+# Capture only keys about to be applied; old file contents are not runtime state.
+snapshot_restore_sysctl() {
+    local line key value
+    local -A seen=()
+    : > "$ROLLBACK_DIR/sysctl.before" || return 1
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line=${line%%#*}; line=${line%%;*}
+        if [[ "$line" =~ ^[[:space:]]*-?([a-zA-Z0-9_./-]+)[[:space:]]*= ]]; then
+            key=${BASH_REMATCH[1]}
+            [[ ! ${seen[$key]+present} ]] || continue
+            value=$(sysctl -n "$key") || return 1
+            [[ "$value" != *$'\n'* ]] || return 1
+            printf '%s=%s\n' "$key" "$value" >> "$ROLLBACK_DIR/sysctl.before" || return 1
+            seen[$key]=1
+        elif [[ "$line" =~ [^[:space:]] ]]; then
+            warn 'Cannot snapshot unsupported managed sysctl assignment.'; return 1
+        fi
+    done < "$SYSCTL_FILE" || return 1
+    touch "$ROLLBACK_DIR/sysctl.changed"
+}
+
+recover_restore_sysctl() {
+    [[ -f "$ROLLBACK_DIR/sysctl.changed" ]] || return 0
+    local key value actual
+    sysctl -p "$ROLLBACK_DIR/sysctl.before" || return 1
+    while IFS='=' read -r key value; do
+        actual=$(sysctl -n "$key") && [[ "$actual" == "$value" ]] || return 1
+    done < "$ROLLBACK_DIR/sysctl.before"
+}
+
+recover_restore_cron() {
+    [[ -f "$ROLLBACK_DIR/cron.changed" ]] || return 0
+    crontab -l > "$ROLLBACK_DIR/cron.current" || return 1
+    cmp -s "$ROLLBACK_DIR/cron.before" "$ROLLBACK_DIR/cron.current" && return 0
+    cmp -s "$ROLLBACK_DIR/cron.after" "$ROLLBACK_DIR/cron.current" || {
+        warn 'Root crontab changed independently; original crontab retained for manual recovery.'; return 1;
+    }
+    crontab - < "$ROLLBACK_DIR/cron.before" && crontab -l > "$ROLLBACK_DIR/cron.current" &&
+        cmp -s "$ROLLBACK_DIR/cron.before" "$ROLLBACK_DIR/cron.current"
+}
+
+recover_restore_acme_parents() {
+    local path saved uid gid mode
+    # Only parent metadata/presence is owned here, never their unrelated contents.
+    for path in /var/www/acme/.well-known /var/www/acme; do
+        saved=$(cat "$ROLLBACK_DIR/acme-parent-${path##*/}") || return 1
+        if [[ "$saved" == absent ]]; then
+            if [[ -e "$path" || -L "$path" ]]; then
+                [[ -d "$path" && ! -L "$path" ]] && rmdir -- "$path" || return 1
+            fi
+        else
+            read -r uid gid mode <<< "$saved"
+            [[ -d "$path" && ! -L "$path" ]] &&
+                chown "$uid:$gid" -- "$path" && chmod "$mode" -- "$path" &&
+                [[ "$(stat -c '%u %g %a' -- "$path")" == "$saved" ]] || return 1
+        fi
+    done
+}
+
+snapshot_restore_target() {
+    local path
+    ROLLBACK_DIR=$(mktemp -d "$BACKUP_STORE/.rollback-XXXXXX") || die 'Cannot create private rollback directory.'
+    chmod 0700 "$ROLLBACK_DIR" || die 'Cannot protect private rollback directory.'
+    for path in /var/www/acme /var/www/acme/.well-known; do
+        if [[ -e "$path" || -L "$path" ]]; then
+            [[ -d "$path" && ! -L "$path" ]] || die "Cannot snapshot ACME parent directory: $path"
+            stat -c '%u %g %a' -- "$path" > "$ROLLBACK_DIR/acme-parent-${path##*/}" || die "Cannot snapshot ACME parent metadata: $path"
+        else
+            printf 'absent\n' > "$ROLLBACK_DIR/acme-parent-${path##*/}" || die "Cannot snapshot ACME parent absence: $path"
+        fi
+    done
+    local -a owned=("${RUNTIME_PATHS[@]}" "${TREE_PATHS[@]}" "${EXTRA_PATHS[@]}" /etc/systemd/system/AdGuardHome.service /var/www/acme/.well-known/acme-challenge)
+    for path in "${owned[@]}"; do
+        if [[ -e "$path" || -L "$path" ]]; then
+            mkdir -p "$ROLLBACK_DIR/files$(dirname "$path")" || die "Cannot prepare rollback copy: $path"
+            if [[ "$path" == /etc/nginx ]]; then
+                copy_nginx_tree "$path" "$ROLLBACK_DIR/files$path" || die "Cannot copy rollback state: $path"
+            else
+                cp -aT --reflink=auto -- "$path" "$ROLLBACK_DIR/files$path" || die "Cannot copy rollback state: $path"
+            fi
+        fi
+    done
+    # Diagnostics without testfiles (about 1.1 GiB of zeros): Restore and rollback create them again.
+    if [[ -d /var/www/diagnostics ]]; then
+        mkdir -p "$ROLLBACK_DIR/files/var/www/diagnostics" || die 'Cannot prepare rollback copy: /var/www/diagnostics'
+        # umask 077 made the snapshot directory 0700 root:root; keep the original owner and mode.
+        chown --reference=/var/www/diagnostics -- "$ROLLBACK_DIR/files/var/www/diagnostics" &&
+            chmod --reference=/var/www/diagnostics -- "$ROLLBACK_DIR/files/var/www/diagnostics" ||
+            die 'Cannot copy rollback state: /var/www/diagnostics'
+        find /var/www/diagnostics -mindepth 1 -maxdepth 1 ! -name testfiles \
+            -exec cp -a --reflink=auto -t "$ROLLBACK_DIR/files/var/www/diagnostics" -- {} + ||
+            die 'Cannot copy rollback state: /var/www/diagnostics'
+    fi
+    # Clean-host recovery has no previous objects to copy.
+    for path in "$DB" /usr/local/x-ui/x-ui /etc/nginx/nginx.conf; do
+        [[ ! -e "$path" || -f "$ROLLBACK_DIR/files$path" ]] || die "Missing rollback file: $path"
+    done
+    if [[ -f "$DB" ]]; then quick_check "$ROLLBACK_DIR/files$DB"; fi
+    # Successful copies and SQLite validation must precede the first deletion.
+    printf 'complete\n' > "$ROLLBACK_DIR/ready" || die 'Cannot mark rollback snapshot ready.'
+}
+
+recover_restore_target() {
+    local service path failed=0
+    if (( RESTORE_MUTATED )); then
+        [[ -f "$ROLLBACK_DIR/ready" ]] || return 1
+        for service in nginx x-ui mtr-backend AdGuardHome; do
+            if systemctl cat "$service" >/dev/null 2>&1; then systemctl stop "$service" || failed=1; fi
+        done
+        (( ! failed )) || return 1
+        for path in "${RUNTIME_PATHS[@]}" "${TREE_PATHS[@]}" "${EXTRA_PATHS[@]}" /var/www/diagnostics /etc/systemd/system/AdGuardHome.service /var/www/acme/.well-known/acme-challenge; do
+            if [[ "$path" == /etc/nginx ]]; then
+                replace_nginx_state "$ROLLBACK_DIR/files$path" rollback || failed=1
+                continue
+            fi
+            rm -rf -- "$path" || failed=1
+            if [[ -e "$ROLLBACK_DIR/files$path" || -L "$ROLLBACK_DIR/files$path" ]]; then
+                mkdir -p "$(dirname "$path")" && cp -aT -- "$ROLLBACK_DIR/files$path" "$path" || failed=1
+            fi
+        done
+        # The snapshot has no testfiles; failing to create them again must not fail the rollback.
+        if [[ -d "$ROLLBACK_DIR/files/var/www/diagnostics" ]]; then
+            create_diagnostics_testfiles
+            [[ $(stat -c %s /var/www/diagnostics/testfiles/test-1g.bin 2>/dev/null) == 1073741824 ]] ||
+                warn $'Файлы для speedtest не созданы заново (например, нет места на диске). Остальное состояние откатано.\nspeedtest files were not recreated (for example, the disk is full). The rest of the previous state was rolled back.'
+        fi
+        recover_restore_acme_parents || { warn 'Cannot verify original ACME parent directories; independent contents retained.'; failed=1; }
+        recover_restore_firewall || { warn 'Cannot verify original UFW rules/state.'; failed=1; }
+        recover_restore_cron || { warn 'Cannot verify original root crontab.'; failed=1; }
+        recover_restore_sysctl || { warn 'Cannot verify original runtime sysctl values.'; failed=1; }
+        systemctl daemon-reload || failed=1
+        if [[ "${OLD_ACTIVE[nginx]}" == active ]]; then nginx -t || failed=1; fi
+        rm -f -- "$XHTTP_SOCKET" || failed=1
+    fi
+    for service in x-ui mtr-backend AdGuardHome nginx certbot.timer; do
+        if [[ "${OLD_ACTIVE[$service]}" == active ]]; then
+            systemctl is-active --quiet "$service" || systemctl start "$service" || failed=1
+            systemctl is-active --quiet "$service" || failed=1
+        else
+            if systemctl is-active --quiet "$service"; then systemctl stop "$service" || failed=1; fi
+        fi
+        if [[ "${OLD_ENABLED[$service]}" == 1 ]]; then
+            systemctl enable "$service" || failed=1
+        elif systemctl is-enabled --quiet "$service"; then
+            systemctl disable "$service" || failed=1
+        fi
+    done
+    (( ! failed ))
+}
+
+# Shared with fresh installation via the installed, sourceable Backup helper.
+tune_conntrack() {
+    python3 -I - "$@" <<'PYCONNTRACK'
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+from tempfile import NamedTemporaryFile
+
+key = 'net/netfilter/nf_conntrack_max'
+sysctl_key = key.replace('/', '.')
+parameter = Path('/proc/sys') / key
+# Apply the floor after the usual distro and host sysctl drop-ins.
+config = Path('/etc/sysctl.d/zz-3x-ui-conntrack.conf')
+rule = Path('/etc/udev/rules.d/60-3x-ui-conntrack.rules')
+systemd_sysctl = '/usr/lib/systemd/systemd-sysctl'
+marker = '# Managed by 3X-UI AUTO NGINX\n'
+assignment = f'{sysctl_key} = '
+rule_text = marker + ('ACTION=="add", SUBSYSTEM=="module", KERNEL=="nf_conntrack", '
+                      f'RUN+="{systemd_sysctl} --prefix=/{key}"\n')
+
+
+def read_optional(path):
+    try:
+        return path.read_text()
+    except FileNotFoundError:
+        return ''
+
+
+def save(path, text):
+    with NamedTemporaryFile(mode='w', dir=path.parent, delete=False) as temp:
+        temporary = Path(temp.name)
+        try:
+            temp.write(text)
+            temp.flush()
+            os.fchown(temp.fileno(), 0, 0)
+            os.fchmod(temp.fileno(), 0o644)
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def tune():
+    current = int(parameter.read_text())
+    mem = re.search(r'^MemTotal:[ \t]+([1-9][0-9]*)[ \t]+kB$', Path('/proc/meminfo').read_text(), re.M)
+    if not mem:
+        raise ValueError('cannot determine MemTotal in /proc/meminfo')
+    kib = int(mem[1])
+    minimum = 32768 if kib <= 1048576 else 131072 if kib <= 4194304 else 262144
+
+    previous = read_optional(config)
+    if config.is_symlink() or (config.exists() and not re.fullmatch(
+            rf'{re.escape(marker + assignment)}[0-9]+\n', previous)):
+        raise ValueError(f'{config} belongs to the administrator')
+    existing_rule = read_optional(rule)
+    if rule.is_symlink() or (rule.exists() and existing_rule != rule_text):
+        raise ValueError(f'{rule} belongs to the administrator')
+
+    limit = max(current, minimum)
+    if sys.argv[1:] == ['plan']:
+        print(json.dumps(dict(key=sysctl_key, before=current, after=limit,
+                              files={str(config): f'{marker}{assignment}{limit}\n', str(rule): rule_text})))
+        return
+    if current < limit:
+        subprocess.run(['sysctl', '-q', '-w', f'{sysctl_key}={limit}'], check=True)
+        if int(parameter.read_text()) != limit:
+            raise ValueError(f'{key} did not retain {limit}')
+    if not existing_rule:
+        rule.parent.mkdir(parents=True, exist_ok=True)
+        save(rule, rule_text)
+    try:
+        desired = f'{marker}{assignment}{limit}\n'
+        if previous != desired:
+            save(config, desired)
+    except OSError:
+        if not existing_rule:
+            rule.unlink()
+        raise
+    print(f'[OK] Conntrack: nf_conntrack_max={limit} (minimum {minimum}).')
+
+
+try:
+    tune()
+except (OSError, ValueError, subprocess.CalledProcessError) as error:
+    print(f'[WARN] Conntrack: {error}', file=sys.stderr)
+PYCONNTRACK
+}
+
+cmd_restore() {
+    stage 'Restore preflight'
+    preflight_target_telemt
+    local archive=${1:-} service path
+    [[ -n "$archive" && -f "$archive" ]] || die 'Usage: x-ui-backup restore <existing archive.tar.gz>'
+    archive=$(readlink -f -- "$archive")
+    for path in "${RUNTIME_PATHS[@]}" "${TREE_PATHS[@]}" "${EXTRA_PATHS[@]}" /var/www/diagnostics; do
+        [[ "$archive" != "$path" && "$archive" != "$path/"* ]] ||
+            die 'Move the archive outside managed paths (for example /var/backups/x-ui) before restore.'
+    done
+    host_identity
+    # Bootstrap archive tools before validation/extraction; managed state is untouched.
+    install_missing_packages python3 gzip tar
+    gzip -t -- "$archive" || die 'Archive gzip integrity check failed.'
+    validate_archive "$archive"
+    prepare_store restore
+    tar -xzf "$archive" -C "$STAGING" --same-owner
+    check_compatibility
+    install_missing_packages "${PACKAGES[@]}"
+    check_python_dependencies
+    stage 'Проверка архива / Checking the archive'
+    # Historical v3 archives may contain other files in this directory.
+    local staged_dot="$STAGING/files/etc/nginx/stream-dot.d"
+    if [[ -d "$staged_dot" && ! -L "$staged_dot" ]]; then
+        find "$staged_dot" -mindepth 1 -maxdepth 1 ! -name adguard-dot.conf -exec rm -rf -- {} +
+        [[ ! -L "$staged_dot/adguard-dot.conf" ]] || rm -f -- "$staged_dot/adguard-dot.conf"
+    else
+        rm -f -- "$staged_dot"
+    fi
+    exclude_staged_telemt restore
+    quick_check "$STAGING/files$DB"
+    ADGUARD_HOME=$(python3 -c 'import json,sys; print(str(json.load(open(sys.argv[1]))["adguard_home"]).lower())' "$STAGING/meta.json")
+    load_restored_services
+    if [[ "$ADGUARD_HOME" == true ]]; then
+        command -v gpg >/dev/null && command -v gpgv >/dev/null || install_missing_packages gnupg gpgv
+        preflight_staged_adguard
+    fi
+    preflight_staged_core
+    preflight_target_certbot_ownership
+    local certificate_domains vision_account_domain
+    certificate_domains=$(restored_certificate_domains "$STAGING/files/etc/letsencrypt/renewal-hooks/deploy/3x-ui-auto-nginx") || die 'Invalid certificate domains.'
+    vision_account_domain=$(restored_vision_domain "$STAGING/files/etc/letsencrypt/renewal-hooks/deploy/3x-ui-auto-nginx-vision") || die 'Invalid Vision domain.'
+    local -a account_domains
+    mapfile -t account_domains <<< "$certificate_domains"
+    [[ -z "$vision_account_domain" ]] || account_domains+=("$vision_account_domain")
+    project_certbot_accounts "$STAGING/files/etc/letsencrypt" "${account_domains[@]}" > /dev/null || die 'Invalid/conflicting managed Certbot account metadata.'
+    save_restore_services
+    pause_certbot_timer
+    # Quiesce only after incoming staged state passes all static/native checks.
+    for service in nginx x-ui mtr-backend AdGuardHome; do
+        if systemctl cat "$service" >/dev/null 2>&1; then
+            systemctl stop "$service" || die "Cannot stop $service before rollback snapshot."
+        fi
+    done
+    snapshot_restore_target
+    if [[ -f "$ROLLBACK_DIR/files$DB" ]]; then
+        sync -f -- "$ROLLBACK_DIR" || die 'Cannot synchronize the snapshot of the current installation.'
+    fi
+    RESTORE_MUTATED=1
+    cleanup_adguard || die 'Cannot clean target AdGuard Home; core state was not replaced.'
+    stage 'Stopping services and restoring managed state'
+    replace_managed_state
+    install -d -o root -g root -m 0755 /etc/nginx/snippets/x-ui-auto-optional || die 'Cannot prepare optional nginx include directory.'
+    if [[ "$ADGUARD_HOME" == true ]]; then
+        chown -R root:root /opt/AdGuardHome
+        chmod 0700 /opt/AdGuardHome
+        chmod 0755 /opt/AdGuardHome/AdGuardHome
+        chmod 0600 /opt/AdGuardHome/AdGuardHome.yaml /opt/AdGuardHome/managed.json
+        . /usr/local/lib/3x-ui-pro/managed-adguard.sh
+        agh_config && [[ "$AGH_ARCH" == "$ARCH" ]] || die 'Cannot validate restored AdGuard Home state.'
+        if [[ "${RESTORED_ACTIVE[AdGuardHome]}" == active ]]; then
+            agh_install_service || die 'Cannot recreate/start restored AdGuard Home service.'
+        else
+            prepare_stopped_adguard_service || die 'Cannot recreate stopped AdGuard Home service.'
+        fi
+    fi
+    repair_panel_certificates
+    prepare_mtr_backend
+    regenerate_diagnostics
+    rm -rf /var/www/acme/.well-known/acme-challenge
+    prepare_acme_webroot
+    remove_legacy_certbot_cron || die 'Cannot remove the exact legacy project renewal job.'
+    restore_firewall
+    stage 'Restoring saved service states'
+    systemctl daemon-reload
+    nginx -t > "$STAGING/nginx-test.log" 2>&1 || die 'nginx -t failed; nginx was not started. Fix the configuration and rerun restore.'
+    rm -f -- "$XHTTP_SOCKET"
+    restore_service_states
+    check_health
+    trap cleanup EXIT
+    RESTORE_RECOVERY=0 RESTORE_MUTATED=0
+    if [[ -f "$ROLLBACK_DIR/files$DB" ]]; then
+        local previous="$BACKUP_STORE/.previous-${ROLLBACK_DIR##*/.rollback-}"
+        if mv -T -- "$ROLLBACK_DIR" "$previous"; then
+            ROLLBACK_DIR=$previous
+            sync -f -- "$BACKUP_STORE" || warn 'Could not synchronize the retained snapshot directory name.'
+        fi
+        if [[ ${XUI_RESTORE_LANG:-en} == ru ]]; then
+            ok "Снимок заменённой установки сохранён в $ROLLBACK_DIR"
+        else
+            ok "Snapshot of the replaced installation retained at $ROLLBACK_DIR"
+        fi
+    else
+        rm -rf -- "$ROLLBACK_DIR"
+    fi
+    ROLLBACK_DIR=''
+    tune_conntrack || warn 'Conntrack: shared tuning helper could not run.'
+    printf '\nRestore completed successfully.\n'
+    warn 'Recovery uses the saved domains. On a new VPS, point their DNS to this VPS separately.'
+    if [[ -n "$RESTORE_DOT_WARNING" ]]; then
+        if [[ ${XUI_RESTORE_WARNING_FD:-} == 5 ]]; then
+            printf '%s\n' "$RESTORE_DOT_WARNING" >&5
+        else
+            warn "$RESTORE_DOT_WARNING"
+        fi
+    fi
+}
+
+# Explicit one-shot maintenance: reuse trusted renderers without running Restore.
+cmd_update_hooks() (
+    local deploy=/etc/letsencrypt/renewal-hooks/deploy domains vision directory='' name
+    local -a hooks=(3x-ui-auto-nginx) changed=() names
+    [[ -d "$deploy" && ! -L /etc/letsencrypt && ! -L /etc/letsencrypt/renewal-hooks && ! -L "$deploy" ]] ||
+        die 'Unsafe/missing project deploy directory; no hooks changed.'
+    domains=$(restored_certificate_domains "$deploy/3x-ui-auto-nginx") || die 'Unrecognized project hook; no hooks changed.'
+    mapfile -t names <<< "$domains"
+    vision=$(restored_vision_domain "$deploy/3x-ui-auto-nginx-vision") || die 'Unrecognized Vision hook; no hooks changed.'
+    [[ -z "$vision" ]] || hooks+=(3x-ui-auto-nginx-vision)
+    for name in "${hooks[@]}"; do
+        [[ "$(stat -c '%u:%g:%a' "$deploy/$name")" == '0:0:755' ]] || die 'Unowned project hook; no hooks changed.'
+    done
+    directory=$(mktemp -d /etc/letsencrypt/.3x-ui-hooks-XXXXXX) || die 'Cannot prepare private hook update.'
+    chmod 0700 "$directory" || die 'Cannot protect hook update directory.'
+    # Each rename is atomic; a later failure restores every attempted replacement.
+    trap 'result=$?; trap - EXIT ERR; if (( result )); then
+        for name in "${changed[@]}"; do
+            if cp -a -- "$directory/$name.old" "$directory/$name.restore" &&
+               mv -fT -- "$directory/$name.restore" "$deploy/$name"; then :;
+            else warn "Cannot restore project hook: $name"; fi
+        done
+        warn "Hook update failed; original files retained in $directory";
+    fi; exit "$result"' EXIT
+    trap 'exit 1' ERR
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    render_certificate_hook "${names[0]}" "${names[1]}" > "$directory/3x-ui-auto-nginx.new"
+    if [[ -n "$vision" ]]; then render_vision_hook "$vision" > "$directory/3x-ui-auto-nginx-vision.new"; fi
+    # Prepare and validate both files before the first replacement.
+    for name in "${hooks[@]}"; do
+        bash -n "$directory/$name.new"
+        chown root:root "$directory/$name.new"
+        chmod 0755 "$directory/$name.new"
+        cp -a -- "$deploy/$name" "$directory/$name.old"
+    done
+    for name in "${hooks[@]}"; do
+        cmp -s "$deploy/$name" "$directory/$name.new" && continue
+        changed+=("$name")
+        mv -fT -- "$directory/$name.new" "$deploy/$name"
+    done
+    if (( ${#changed[@]} )); then
+        ok 'Hooks updated successfully; services and certbot.timer were not changed.'
+        printf 'Original hooks: %s\n' "$directory"
+    else
+        rm -rf -- "$directory"
+        ok 'Project hooks are already current.'
+    fi
+)
+
+cmd_list() {
+    local archive entry stamp
+    shopt -s nullglob
+    local archives=("$BACKUP_STORE"/*.tar.gz) sorted=()
+    if (( ! ${#archives[@]} )); then printf 'No backups in %s\n' "$BACKUP_STORE"; return; fi
+    # Newest file time first, equal times by name descending (names hold the UTC creation time).
+    # Entries without a file time of their own (a broken link, a directory) go last.
+    for archive in "${archives[@]}"; do
+        [[ -f "$archive" ]] && stamp=$(stat -L -c %Y -- "$archive" 2>/dev/null) || stamp=-1
+        sorted+=("$stamp"$'\t'"$archive")
+    done
+    while IFS= read -r -d '' entry; do
+        archive=${entry#*$'\t'}
+        printf '%q %8s\n' "${archive##*/}" "$(du -h "$archive" | cut -f1)"
+    done < <(printf '%s\0' "${sorted[@]}" | LC_ALL=C sort -z -t $'\t' -k1,1nr -k2r)
+}
+
+# Protocol 1: fd 9 is an inherited open-file description of this private inode.
+# Re-locking that same description is nested ownership, never an env bypass.
+acquire_stack_lock() {
+    local directory=/run/3x-ui-auto-nginx path=/run/3x-ui-auto-nginx/operation.lock info candidate executable parent=$$
+    local -a ancestors=() argv=()
+    [[ $EUID == 0 ]] || { printf 'Run this operation as root.\n' >&2; return 1; }
+    command -v flock >/dev/null || { printf 'Required tool unavailable: flock (util-linux).\n' >&2; return 1; }
+    if [[ ! -e "$directory" && ! -L "$directory" ]]; then
+        mkdir -m 0700 -- "$directory" || return 1
+    fi
+    [[ -d "$directory" && ! -L "$directory" && $(stat -c '%u:%g:%a' "$directory") == 0:0:700 ]] || {
+        printf 'Unsafe operation lock directory.\n' >&2; return 1;
+    }
+    if [[ ! -e "$path" && ! -L "$path" ]]; then
+        (umask 077; set -o noclobber; : > "$path") || return 1
+    fi
+    [[ -f "$path" && ! -L "$path" && $(stat -c '%u:%g:%a:%h' "$path") == 0:0:600:1 ]] || {
+        printf 'Unsafe operation lock file.\n' >&2; return 1;
+    }
+    info=$(stat -Lc '%d:%i' "$path") || return 1
+    if [[ $(stat -Lc '%d:%i' /proc/self/fd/9 2>/dev/null) != "$info" ]]; then
+        exec 9<> "$path" || return 1
+    fi
+    [[ $(stat -Lc '%d:%i' /proc/self/fd/9) == "$info" ]] || return 1
+    flock -n 9 || { printf 'Another stack operation is running.\n' >&2; return 75; }
+    # Historic lock-unaware processes cannot be retroactively locked. Refuse
+    # identifiable peers, excluding this process and its own trusted ancestors.
+    while [[ "$parent" =~ ^[0-9]+$ && "$parent" != 0 ]]; do
+        ancestors+=("$parent")
+        parent=$(awk '/^PPid:/ {print $2}' "/proc/$parent/status" 2>/dev/null) || break
+    done
+    for candidate in /proc/[0-9]*/cmdline; do
+        parent=${candidate#/proc/}; parent=${parent%/cmdline}
+        [[ " ${ancestors[*]} " != *" $parent "* ]] || continue
+        argv=()
+        mapfile -d '' -t argv 2>/dev/null < "$candidate" || continue
+        # Match script argv, not arbitrary substrings in bash -c or test code.
+        executable=${argv[0]:-}
+        case "${executable##*/}" in bash|sh|env) ;; *) continue ;; esac
+        case "${argv[1]:-}" in
+            */x-ui-backup|*/x-ui-backup.sh)
+                case "${argv[2]:-}" in backup|restore|update-hooks)
+                    printf 'An existing Backup utility is running; let it finish first.\n' >&2; return 75 ;;
+                esac ;;
+        esac
+    done
+}
+
+main() {
+    local BACKUP_JSON=0
+    case ${1:-} in
+        capabilities) printf '%s\n' 'xui-backup:1 inspect backup-json lock-fd9'; return ;;
+        telemt-check)
+            # Exit 10 when TWPM is found: lets the installer menu show the same refusal in Russian first.
+            local found=0
+            telemt_present || found=$?
+            (( found )) || return 10
+            return 0 ;;
+        inspect)
+            [[ $# == 2 ]] || die 'Usage: x-ui-backup inspect <archive>'
+            command -v python3 >/dev/null && command -v gzip >/dev/null || die 'Inspect requires Python 3 and gzip; no packages were installed.'
+            validate_archive "$2" inspect
+            return ;;
+        extract-client-db)
+            [[ $# == 3 && -n "$2" && -n "$3" ]] || die 'Usage: x-ui-backup extract-client-db <archive> <new-directory>'
+            validate_archive "$2" client-db "$3"
+            return ;;
+    esac
+    if [[ ${1:-} == extract ]]; then
+        [[ $# == 3 && -n "$2" && -n "$3" ]] || die 'Usage: x-ui-backup extract <archive> <new-directory>'
+        validate_archive "$2" extract "$3"
+        return
+    fi
+    require_root
+    case ${1:-} in backup|restore|update-hooks|lock-check) acquire_stack_lock || return $? ;; esac
+    [[ ${1:-} != lock-check ]] || return 0
+    case ${1:-} in backup|restore|update-hooks)
+        [[ ! -e /var/lib/3x-ui-auto-nginx/change-domains/journal.json && ! -L /var/lib/3x-ui-auto-nginx/change-domains/journal.json &&
+           ! -L /var/lib/3x-ui-auto-nginx/change-domains && ! -L /var/lib/3x-ui-auto-nginx ]] ||
+            die 'Unfinished Change Domains operation: start the manager through SSH for verified recovery before Backup/Restore.' ;;
+    esac
+    run_backup_command "$@"
+}
+
+# The Update worker already owns fd9 and has armed its crash-recovery journal.
+# Public operations enter through main(), including its pending-operation check.
+run_backup_command() {
+    local BACKUP_JSON=0
+    if [[ ${1:-} == backup && ${2:-} == --json && $# == 2 ]]; then
+        BACKUP_JSON=1
+        exec 3>&1 1>&2
+    fi
+    export LC_ALL=C
+    trap cleanup EXIT
+    trap 'printf "\n" >&2; paint 2 "1;31" "[FAIL]" >&2; printf " Operation failed during: %s\n" "$STAGE" >&2; exit 1' ERR
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    case ${1:-} in
+        backup) cmd_backup ;;
+        restore) trap 'cleanup restore' EXIT; cmd_restore "${2:-}" ;;
+        list) cmd_list ;;
+        update-hooks) cmd_update_hooks ;;
+        *) die 'Usage: x-ui-backup {backup [--json]|inspect <archive>|restore <archive>|extract <archive> <new-directory>|list|update-hooks}' ;;
+    esac
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then main "$@"; fi

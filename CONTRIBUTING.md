@@ -1,0 +1,330 @@
+# Contributing to 3x-ui Auto Nginx
+
+## Development
+
+`main` is the maintained production line. Create `feat/*`, `fix/*`, `docs/*` or `chore/*` branches and open pull requests against `main`. Upstream is a reference source; do not automatically synchronize it.
+
+Create all new PRs as **Draft**. The agent may mark its own PR **Ready for review** when implementation is complete, the final commit is pushed, necessary local checks pass, and no further changes are planned. Do not wait for long-running GitHub CI first: Full Fresh already starts automatically on every push. Waiting for Full Fresh in the working session is unnecessary; report the exact HEAD and actual **PASS**, **FAIL**, **IN PROGRESS** or **NOT RUN** states at handoff. Switching Draft to Ready does not start a new Full Fresh run. If another commit is needed, push it; no Draft round-trip is required. This permission does not authorize merge, actual tags/releases, Prepare Release dispatch, publication, Settings/Rulesets changes or VPS operations.
+
+Review product wording with the maintainer in Russian (`README.md`) first, then adapt all seven languages; Russian is the default GitHub landing page (`README.md`), and the full English adaptation is in `README_EN.md`. `README_RU.md` preserves older Russian links. Preserve exact commands, safety warnings and upstream attribution in every full translation. The maintainer has adopted `GPL-3.0-only` for original xPROMSx developments and changes. Follow the partial scope in `LICENSE` and `THIRD_PARTY_NOTICES.md`; do not claim permission to relicense inherited material. Additional attribution terms (GPL-3.0 section 7) are in docs/NOTICE.md; keep them in every document and installer screen that carries the credit.
+
+## Required checks
+
+The required checks are defined in the repository Rulesets on GitHub.
+
+The ordinary checks retain their unique names and run for pushes to `main`,
+pull requests targeting `main`, and manual `workflow_dispatch`. Full Fresh runs
+on `opened`, `reopened` and `synchronize` (every push) for a PR targeting `main`, Draft included; switching Draft to Ready does not start a new run. These PR validation workflows
+have read-only repository permissions and no repository-secret dependency.
+
+Auto rerun makes at most one automatic retry of failed jobs for a push to
+`main` or a scheduled Upstream Canary run. The job summary records the
+decision and the failed jobs. PR runs receive no automatic retries.
+For a confirmed temporary infrastructure failure, rerun only the failed jobs
+on the current PR head SHA. Fix a reproducible defect before running it again.
+
+Reproduce the full suites on a disposable Ubuntu 24.04 test environment:
+
+```bash
+sudo apt-get update
+sudo apt-get install -y --no-install-recommends nginx libnginx-mod-stream certbot sqlite3 openssl curl python3 python3-configobj python3-cryptography tar gzip shellcheck iproute2 apache2-utils
+mapfile -d '' -t scripts < <(git ls-files -z -- '*.sh')
+for script in "${scripts[@]}"; do bash -n "$script"; done
+shellcheck --severity=error "${scripts[@]}"
+python3 tests/run_ci.py --check-completeness
+NGINX_BIN=/usr/sbin/nginx python3 tests/run_ci.py --suite nonroot
+export NGINX_BIN=/usr/sbin/nginx
+sudo --preserve-env=NGINX_BIN python3 tests/run_ci.py --suite root
+NGINX_BIN=/usr/sbin/nginx python3 tests/run_ci.py --suite integration
+NGINX_BIN=/usr/sbin/nginx python3 tests/run_ci.py --suite services
+git diff --check
+```
+
+The canonical runner collects only TestCase classes defined in each `tests/test_*.py` module, so imported classes run once. Assign every new TestCase to exactly one suite in `tests/run_ci.py`; completeness fails for unassigned classes or stale/duplicate entries. New test methods in an existing class are included automatically. Do not use `unittest discover` as the CI entry point: existing imports would execute tests twice.
+
+For targeted development checks, repeat `--test` with exact class or method IDs.
+The runner validates the full registry first and runs each selected method once
+in its registered suite. Empty or unknown IDs fail. Targeted runs require
+`--suite`, follow its EUID rules, and cannot be combined with shards or
+`--check-completeness`. Required CI still runs the complete suites.
+
+```bash
+python3 tests/run_ci.py --suite nonroot --test test_release_asset.ReleaseAsset
+python3 tests/run_ci.py --suite nonroot \
+  --test test_release_asset.ReleaseAsset.test_reproducible_pinned_asset_override_and_interactive_stdin
+```
+
+The hosted Backup/Restore job runs four root-test shards concurrently, then
+runs the 14 `ManagerBackup` peer-lock tests exclusively. `--suite root --root-shard N`
+(N = 1..5) splits `PersonalBackup` between two shards, assigns `AuditRecovery`
+to the third, and the other non-lock root tests to the fourth; shard five
+isolates `ManagerBackup`. The canonical collector includes new methods, and any
+failed shard fails the job. Plain `--suite root` remains sequential for local use.
+
+The hosted XHTTP job runs four non-root processes concurrently in one step:
+three shards of the `integration` suite (`--integration-shard N`, N = 1..3: the
+full gRPC test alone, the direct gRPC test with the other heavy transport tests,
+and every remaining integration test) and the `nonroot` suite. Each process prints
+its own PASS/FAIL and any failure fails the step. `run_ci.py` raises, and
+`--check-completeness` fails, if a named test is missing or an integration test is
+not in exactly one shard; plain `--suite integration` runs all of them sequentially
+for local use. gRPC iteration counts and timeouts are the same in every process.
+
+The `nonroot`, `integration` and `services` suites require EUID != 0; the `root` suite requires EUID 0 for ownership/permission coverage. The `systemd` suite requires EUID 0 **inside its disposable VM**, with systemd as PID 1. Do not run non-root suites under sudo. Legacy entry commands remain available for compatibility but are not the canonical CI interface.
+
+CI checks every tracked shell script with `bash -n` and ShellCheck **error-only**. Existing warning/info/style findings are not suppressed or claimed clean. All tracked workflow YAML is checked with actionlint 1.7.12, downloaded from its official release with a pinned SHA-256 verified before extraction; the workflow records the exact download and checksum.
+
+Every confirmed bug must follow: **reproducing RED regression test → fix → same test PASS → full suite PASS**.
+
+Fast regression (`nonroot`/`root`) uses fixtures, fault injection and negative paths. Real integration uses nginx, pinned/checksummed Xray from the verified 3x-ui baseline, the real private-state x-ui subscription backend and Mihomo. The integration suite downloads verified official binaries automatically; there are no silent missing-binary skips or repository secrets. For offline runs, `INTEGRATION_ARTIFACTS` may point to downloaded `x-ui.tar.gz`, `x-ui.sha256` and `mihomo.gz`, plus each `x-ui-linux-armv5/armv6/armv7.tar.gz` archive and its `.sha256` sidecar for the verified-baseline ARM checks; the same hash verification remains mandatory. All listeners and state stay local/temporary, and child processes have bounded cleanup. Most GitHub jobs have 25-minute deadlines; the full fresh-install Ubuntu 26.04 job has a 60-minute deadline, including three Change Domains operations with full Backup v3.
+
+Real services (`services`) runs on native `ubuntu-24.04` and `ubuntu-26.04` hosted runners. The existing service fixtures cover historical official AdGuard Home v0.107.79 and loopback DNS, nginx TLS DoH/admin, and Certbot HTTP-01 issuance/renewal against pinned Pebble v2.10.1 with validation enabled and local DNS. No public DNS, Let's Encrypt or secrets are used. Both native jobs also run the pinned official panel’s embedded AmneziaWG TCP/UDP, client export, restart and cryptographic-negative test; no kernel module or external VPN server is installed. `SERVICES_ARTIFACTS` can supply `agh.tar.gz`, `agh80.tar.gz` and `pebble.tar.gz` offline; the pinned hashes are still checked before execution. The same service suite also performs a real `.79 → .80` native updater/re-exec through nginx, retaining DNS, DoH, administrator access, ClientID, rewrite, data and the official signature file. Its TLS index fixture only controls the upstream announcement/download boundary; this process-level test does not claim native systemd recovery. Full Fresh separately exercises the historical released helpers, enablement, old-archive Restore, the actual systemd updater and signed `.80` Backup/Restore/Change Domains in the existing guest.
+
+The private Backup v3 fixture restores real files and runs the verified AGH binary, DNS/DoH/admin and certificate checks. It uses sudo only for private archived ownership checks; all managed paths are relocated into temporary directories. Systemd, Xray, firewall and other core service management remain controlled fixtures, so this is **PARTIAL Restore integration**, not a full real-system recovery claim. The deploy-hook test uses actual nginx validation/reload and renewed TLS certificates; x-ui restart and systemd state are controlled fixtures.
+
+The v2 integration case starts official 3x-ui v3.9.0 with its real client API, CSRF session, native RAW/JSON subscriptions and embedded Xray 26.9.30. It verifies REALITY/XHTTP/Hysteria2/Vision/AWG attachments and per-inbound credentials, then connects through Vision with Xray and Mihomo. HTTPS fallback, PROXY source IP, wrong UUID/SNI/ALPN/trust, closed administrative paths, restart and certificate replacement are real network checks. Certbot/Pebble separately issues and renews three webroot lineages; CI does not claim this is a complete public ACME/systemd/Xray deployment.
+The same Vision/API case and native AWG transfer case run in both Ubuntu service jobs and a normal Debian 13 container. Canonical suite privilege checks remain unchanged; these selected cross-distro cases use private nonroot state.
+
+`stack-services.yml` also runs the canonical `systemd` suite against Ubuntu 24.04, Ubuntu 26.04 and Debian 13 userspace inside QEMU KVM. Docker exports each root filesystem; an ordinary container boots it with the tools image's Ubuntu kernel. No privileged Docker, host cgroups, outside network or paid infrastructure is used. Native Fail2ban/sshd, APT configuration/timers and resolved are exercised. Generated test CA and local authenticated TLS DNS endpoints provide actual TLS traffic, with packet capture excluding plaintext fallback. This tests native distro userspace with a common CI kernel, not each distro's production kernel or cloud network.
+
+VM acceptance requires at least four available CPUs and usable KVM. The shared
+preflight opens `/dev/kvm`, checks its API and creates a VM; every QEMU boot uses
+`-accel kvm` without TCG fallback. Docker exposes only `/dev/kvm`, without
+`--privileged`, CPU quotas or a container memory cap. Fresh retains 4096 MiB guest
+RAM and systemd retains 2048 MiB. Safe job summaries report CPU/RAM availability,
+QEMU peak RSS, cgroup memory/OOM and CPU throttling counters. Missing KVM is an
+explicit failure, including on local machines; it never silently runs TCG. Native security
+scenarios reset consumed Fail2ban start counters only between independent cases;
+unit limits and within-operation failure/rollback checks remain unchanged.
+
+See [v2 audit scope](docs/V2_AUDIT.md) for option states, ownership, portable Restore and remaining live acceptance boundaries.
+
+Live VPS acceptance is still required for public DNS, Let's Encrypt, provider kernel/firewall behavior, external-network acceptance and full recovery. Do not run `x-ui-latest.sh` to test syntax: it removes an existing installation. The controlled VM test below covers fresh installation and cold boot, not arbitrary provider/VPS acceptance. Use a disposable VPS for live checks.
+
+## Full fresh installation acceptance
+
+`fresh-acceptance.yml` runs `bash tests/fresh/run.sh` (Docker, Python 3, Git and
+passwordless sudo required) when a PR targeting `main` is opened, reopened, or updated by a push
+(Draft PRs included); switching Draft to Ready does not start a new run. It checks out the exact event's PR head SHA with full history.
+There is no branch-push or manual-dispatch trigger. A newer launch cancels an older running Full Fresh job for the same PR.
+
+`tests/fresh/run.sh` selects a scenario group through `XUI_FRESH_GROUP`:
+`positive` (installation, consumers, cold boot, Change Domains and Restore),
+`agh` (published v3.0.1 installation, in-place Update, native AdGuard Home update and recovery),
+`negative` (clean-disk failure cases), `all` (all three Ubuntu groups in that
+order) or `debian` (Debian 13 amd64 Installation, Backup v3 and Restore).
+Set `XUI_UPDATE_BASE_REF` to select the Update source revision. The target is the PR head.
+The scope job gates all four independent scenario jobs. For full CI it runs
+shell and Fresh Python syntax checks, selected non-root infrastructure
+fixtures, the real Change Domains helper generator and one private root
+Restore fixture for cutover snapshots. Only `python3-configobj` and
+`python3-cryptography` are installed for this step. If any gate step fails,
+the four VM jobs are skipped and the `Full fresh installer (ubuntu-26.04)`
+aggregate fails. After the gate passes, all four groups must succeed.
+Verified docs-only changes use the documentation smoke with four skipped groups.
+
+The shared harness boots a minimal disk-based VM
+under QEMU KVM with 4 vCPU/4 GiB RAM, runs the unmodified installer `main()` with
+maximum options and one exact checkout SHA, then cold-boots the same disk.
+Actual installed services, subscriptions, restricted MTR HTTP and Xray/AWG data
+transfer are checked; TLS clients explicitly trust the temporary CA and reject
+wrong trust, SNI and credentials. Independent clean disk copies cover mandatory
+APT dependency failure and partial installation after verified DNS rollback.
+The existing canonical regression preserves STOP on unverified rollback.
+
+The Debian group uses the same Ubuntu CI kernel, 4 vCPU and 4096 MiB guest RAM.
+Each of its two clean Debian disks starts without `gpgv` or the application
+stack. A maximum Installation uses the PR SHA, with WARP off and the XHTTP CDN
+profile created disabled. The installed VM creates the Backup v3 archive with
+a DNS rewrite. Restore uses that archive on the second VM with Debian APT
+Security and Fail2ban enabled, leaving UFW inactive and checking a new SSH
+connection. The test verifies the signed AdGuard Home binary, DNS, HTTPS DoH
+GET/POST and certificate-verified public DoT when first installed and restored
+and after cold boots. System DNS-over-TLS is checked on the source, as system
+resolver settings are outside the archive. Panel login and native subscriptions
+are exercised with REALITY, XHTTP, Hysteria2, Vision and AmneziaWG data transfer.
+WS and gRPC coverage checks profiles and listeners. The common CI kernel
+exercises Debian userspace. Testing the Debian production kernel and provider
+network requires the separate VPS acceptance.
+
+Only external DNS/DoT/filter/HTTP-01 services are controlled fixtures (real Pebble
+validation); official package/release downloads remain real. This does not test
+public Let's Encrypt, a provider's kernel/network or full disaster recovery.
+Raw installer logs, disks and private keys are never uploaded. Each dedicated job
+has a 60-minute limit; the positive job includes P/R/Both changes and their three full Backups. Both ordinary native
+services jobs have the standard 25-minute limit; their existing names, Debian 13
+coverage and all systemd jobs remain unchanged.
+
+### Hosted acceptance
+
+New commits after a PASS start a new Full Fresh run automatically. A base update required by strict protection
+also needs fresh acceptance for the resulting revision. Do not merge until the final SHA has
+a real Full Fresh PASS for code changes or a verified documentation-only smoke.
+Never label the documentation exception as Full Fresh PASS.
+
+## Documentation-only CI
+
+Every ordinary job and the final-stage check run `tests/ci_scope.py` after exact
+checkout with full history. A nonempty, reliable Git diff may use the lightweight
+mode only for the eight listed root README files, `AGENTS.md`, `CLAUDE.md`,
+`CONTRIBUTING.md`, Markdown under `docs/`, Markdown, PNG and CSS under
+`docs-site/`, PNG images under `assets/support/`, and the root `zensical.toml`.
+Workflows, code, tests, unknown paths/types (including JS and SVG), nonregular
+or executable files, renames/copies, and diffs containing any such change
+require full CI. A PR uses the merge-base of the event base/head; main pushes use
+before/head across the entire change. Invalid or unavailable revisions fall back to full CI;
+manual dispatch always runs full CI. Branch names, labels and commit messages do
+not classify it.
+
+The stdlib-only smoke validates changed regular paths, UTF-8, the PNG signature
+and a 16 MiB size limit, local file/image references within the checkout, and diff whitespace.
+It checks new/touched references and tolerates unrelated pre-existing broken links;
+it does not contact external sites or enforce Markdown style. Corrupt documents
+fail the job. The ordinary jobs and final-stage check still run the scope/smoke
+step and report what ran. In docs-only mode they skip APT installs, binary
+downloads, test suites, Docker and QEMU.
+
+The separate `Documentation website` workflow runs `zensical build --strict --clean`
+on PRs targeting `main` and on pushes to `main`, independently of the docs-only
+decision. To build locally, install `zensical==0.1.3` in a Python 3.12 virtual
+environment and run the same command from the repository root. The output goes to
+`site/`.
+
+After the repository owner approves publication, select **GitHub Actions** as
+the source in **Settings → Pages** and set the repository Actions variable
+`DOCS_PAGES_ENABLED` to `true`. Run `Documentation website` manually on `main`
+for the first deployment. Later pushes to `main` publish automatically while the
+variable is `true`.
+
+The protected check names stay unchanged. A verified
+documentation-only final check states exactly:
+`DOCS-ONLY: Full Fresh E2E not executed; documentation scope verified.`
+Production and code changes execute all four Full Fresh groups.
+The owner must confirm hosted docs-only behavior with a separately authorized PR
+after merge; synthetic Git-history tests do not prove GitHub merge enforcement.
+
+Ordinary workflow concurrency cancels superseded runs only for the same PR and
+workflow. Main pushes and dispatches have independent run-ID groups; Canary and
+release workflows remain independent. Cancelled runs are not successful checks.
+
+Fresh diagnostics identify the failed scenario and operation, with allowlisted
+locations, exit codes, Vision stages, DNS probe metrics, service names and states,
+and protocol/port pairs where available. Unknown Vision stages become `unknown`.
+Failure evidence comes from the current invocation. Raw logs, DNS names, packets, credentials, addresses and
+URLs remain private. DNS parsing validates the expected Answer A record. The
+scenario checks keep their original assertions and deadlines.
+
+## Verified upstream baseline and Canary
+
+`verified_panel_release()` in `x-ui-latest.sh` is the single version/digest source for production and real integration. The default is 3x-ui v3.12.0 / bundled Xray 26.11.9. Archive pins cover every supported download architecture; full transport integration currently covers **amd64 only**, with additional QEMU ARMv5/v6/v7 CLI, X25519 and config-validation checks. A pinned checksum does not certify architecture-specific runtime behavior.
+
+The installer bootstraps only release-preflight dependencies, then verifies the selected official archive, sidecar and pinned/API digest and validates its layout **before managed cleanup**. Installation consumes that same private archive. Explicit `-version <tag>` requires a published stable release >= v3.8.0 with verifiable assets, and warns when outside the baseline. A manual version choice is not an automatic promotion.
+
+`upstream-canary.yml` runs daily or manually on free Ubuntu 24.04 runners; PRs changing Canary infrastructure also validate it as a non-required check. It runs the existing integration suite with the candidate's own official x-ui and bundled Xray, including native CLI/migration/SQLite persistence, actual RAW/JSON subscriptions, five transport positive/negative pairs and Mihomo. Its report records version, archive SHA-256, bundled Xray and failure diagnostics. It is **not a required PR check**, never writes the baseline, and has no repository-secret or VPS dependency.
+
+A small Actions cache stores only the tested result, keyed by version, digest and test-implementation fingerprint. Unchanged daily candidates reuse the latest tested PASS/FAIL report; preparation/download failures are reported but not cached as tested; changed artifacts/code, manual runs and rerun attempts execute the tests again. Each fresh result gets a unique cache key. Cache eviction causes a fresh run, not a skip. Reports/logs are retained as artifacts for 30 days.
+
+The hosted probe uses GitHub's built-in read-only token for release metadata.
+Local probes use `GITHUB_TOKEN`, fall back to `GH_TOKEN`, and use the public API anonymously if both are unset.
+
+For an explicit local candidate run (non-root, integration dependencies installed):
+
+```bash
+python3 tests/upstream_canary.py probe --directory /tmp/xui-canary --version v3.12.0
+NGINX_BIN=/usr/sbin/nginx python3 tests/upstream_canary.py run --directory /tmp/xui-canary
+python3 tests/upstream_canary.py report --directory /tmp/xui-canary
+```
+
+Promote upstream only in a separate reviewed PR: independently confirm all official archive pins, update the single baseline, run all required checks, and record full installer/live acceptance. Canary **integration PASS is not full installer acceptance**: systemd lifecycle, public ACME/DNS, kernel UFW, reboot/recovery and non-amd64 behavior still require their own acceptance. Canary failures must be investigated, not hidden by changing assertions or silently substituting baseline binaries.
+
+## AdGuard Home maintenance
+
+Fresh installation pins official v0.107.80 and enables native web updates.
+`--enable-agh-updates` is a separate maintenance entry point for recognized
+historical v0.107.79 installations; Installation remains a destructive rebuild.
+The migration refuses implicit `main`, takes both helpers from one exact
+release source (the fixed PROJECT_REF), preserves the installed binary/configuration and service state,
+and uses the shared operation lock. See [the AGH update contract and future
+release command](docs/ADGUARD_UPDATES.md).
+
+Do not remove signature validation
+or execute an archived helper to make a new version pass Restore. Acceptance
+must distinguish a version notification from an actual upstream `.79 → .80`
+update/re-exec; require the final HEAD Full Fresh and native service results.
+Future upstream format/API changes may require a separately reviewed fix.
+
+## Public Git metadata
+
+Before committing, set repository-local `git config user.name xPROMSx` and
+`git config user.email 102687702+xPROMSx@users.noreply.github.com` (never global).
+Verify both author and committer in `git log --format=fuller <base>..HEAD`.
+
+The existing XHTTP job checks only commits introduced by a PR: head reachable
+commits excluding everything reachable from the actual event base. Historical
+identities are preserved. Other supported identities are exact public GitHub
+login/noreply pairs (optional positive numeric ID prefix), conventional `[bot]`
+login/noreply pairs, and `GitHub <noreply@github.com>` web-generated metadata.
+Arbitrary display-name aliases are not inferred. Invalid metadata fails with
+only the commit SHA and role, never the rejected identity.
+
+Local PR-range validation (full history required):
+
+```bash
+GITHUB_EVENT_NAME=pull_request PR_BASE_SHA=<full-base-sha> PR_HEAD_SHA=<full-head-sha> \
+python3 tests/ci_git_identity.py
+```
+
+Missing, malformed, zero, unavailable, unrelated/empty ranges and shallow history
+fail. The check bounds ranges to 1,000 commits and each inspected commit object to
+1 MiB. Diverged target history is supported through the reachable-set difference.
+Push and manual events explicitly skip this PR-only policy; they do not scan all
+historical commits. This checks metadata format, not cryptographic authorship or
+GitHub account ownership. Never rewrite published history without authorization.
+
+## Main protection
+
+The main branch protection requires PRs, the required checks and an up-to-date PR branch, with zero required external approvals. Force pushes and deletion are disallowed. Protection applies to administrators; no standing bypass actor is configured.
+
+Emergency recovery is an explicit maintainer action: preserve the current commit, document the incident and exact intended change, and prefer a repair PR. If CI or protection configuration itself blocks recovery, the repository owner may temporarily amend the protection settings, perform the smallest repair, immediately restore the protections, rerun all required checks and record the outcome. This is not permission for routine direct pushes or a permanently exempt automation account.
+
+## Migration compatibility
+
+The initial main checkpoint is `e02bd9e87768afb11b7cad18fc64d77ee637c3b3`, promoted by fast-forward from `personal` after PR #5.
+
+`personal` and historical feature branches/tags/releases are preserved. Do not remove them as part of migration or routine maintenance. Old runtime paths and test identifiers are retained for Backup/Restore compatibility.
+
+## Releases
+
+Only the owner publishes `vX.Y.Z` project releases, after required checks and merge to `main`, with explicit authorization. Project versions are separate from upstream 3x-ui/Xray versions; `-version <tag>` selects the panel, not this project's assets. Release notes describe user-visible project changes and compatibility limits, not CI, README edits or internal repository tooling. A short release is preferable to presenting internal maintenance as a new installer capability.
+
+The development `x-ui-latest.sh` keeps `PROJECT_REF="${XUI_AUTO_REF:-main}"`. Prepare the release asset from **committed content**, never by editing or copying the working-tree installer manually. `tools/prepare_release.py` checks an existing stable tag against an exact source commit, pins the asset's default to that 40-hex SHA, checks Bash/source initialization and writes a new output directory with `x-ui-latest.sh` and its SHA-256 sidecar. `XUI_AUTO_REF` remains an explicit override. All project-owned helpers follow the same selected tree; no fallback to main or mixed versions is permitted. An exact SHA is immutable even if a tag moves; dynamic Latest is only a download selector, never the source ref inside an asset.
+
+The first language screen and the shared menu header show the manager's own
+version. The tracked script shows `(dev)`. The builder stamps the verified tag
+into the release asset alongside its source SHA. The header works offline and
+the tag stays with the file when `XUI_AUTO_REF` changes the selected source.
+Source verification compares the script against the selected commit with just
+the two canonical metadata values normalized.
+
+Normal owner procedure after merge — no local SHA selection, tag commands, Python invocation or manual asset upload is needed:
+
+1. Open **Actions → Prepare Release → Run workflow**, select **main**, and enter the new stable project version, for example `v2.1.5`.
+2. On success, open the **Draft Release** link in the job summary. The summary records the exact source SHA; the workflow has built and downloaded both attachments and verified their bytes, SHA-256, Bash syntax, tag and source-ref contract.
+3. Write/review the user-facing release notes in GitHub and click **Publish release** as stable Latest. The workflow leaves notes empty and never publishes automatically.
+
+`.github/workflows/prepare-release.yml` is manual-only, not a required PR check. It runs only for this repository's `main`, checks that the dispatched/checked-out SHA is still the current protected main commit, and rejects invalid versions and existing matching tags/releases before writing. GitHub lookup failures are failures, not evidence of absence. It uses the standard `GITHUB_TOKEN` with `contents: write` only for its preparation job; no PAT, extra secret, package installation or heavy acceptance is required. Owner approval and full required acceptance precede dispatch; this lightweight job does not establish installer acceptance.
+
+Preparation creates the tag, invokes the existing builder, attaches both files to a new Draft Release, downloads them for byte/checksum verification, and checks the final tag/release source metadata. It finds exactly one matching tag in the paginated release list and fetches the Draft by numeric Release ID; the tag lookup endpoint is not used for Draft verification. Concurrent preparations do not cancel a running preparation. Any error fails the job without publishing. A created tag or partial Draft may remain: a repeat deliberately refuses to overwrite it. Inspect/resolve those unpublished resources as the owner before trying again; never reuse or modify a published release/tag, including `personal-v*`. The local builder remains available for independent reproduction, not as a required manual release step.
+
+The workflow becomes dispatchable from `main` after merge. Do not run it, create tags/releases, or publish during PR development without explicit owner permission. Review the successful summary before publishing; a failed job is not a prepared release.
+
+Publish the prepared Draft Release only with the owner's authorization, as a stable Latest (not prerelease). The asset name is always **`x-ui-latest.sh`**. Verify all of the following before declaring the release available:
+
+- GitHub's Latest API returns the intended stable tag and lists the installer asset with `download_count`.
+- `https://github.com/xPROMSx/3x-ui-auto-nginx/releases/latest/download/x-ui-latest.sh` downloads the exact built bytes/SHA-256 and source ref.
+- `https://github.com/xPROMSx/3x-ui-auto-nginx/releases/download/v2.1.5/x-ui-latest.sh` serves that specific version; historical assets have not changed.
+- The single Raw GitHub fallback from `main` is available. It is development source and is not promised to match the published release.
+
+All seven READMEs recommend only the permanent GitHub Releases Latest command openly. Its published installer pins the exact release source SHA. The only fallback is `raw.githubusercontent.com/xPROMSx/3x-ui-auto-nginx/main/x-ui-latest.sh`, hidden inside localized `<details>` with a short warning that main may differ from the latest release. Do not add CDN, version-pinned fallbacks or additional install methods. Future releases update Latest without README command edits. Do not add a download badge, telemetry or artificial downloads; a publication verification download checks integrity.
+
+User-facing project releases may include a short companion-project footer linking to [Telegram Web Proxy Manager](https://github.com/xPROMSx/3x-ui-auto-nginx#telemt-web-manager); keep it secondary to the actual release changes.
