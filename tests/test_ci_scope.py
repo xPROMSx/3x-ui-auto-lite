@@ -101,7 +101,7 @@ class CIScope(unittest.TestCase):
                 self.assert_mode(self.check(), 'docs-only')
                 self.assert_mode(self.check('push'), 'docs-only')
         self.write('docs/guide.md', '![QR](../assets/support/qr.png)\n[RU](../README.md)\n')
-        self.write('README_AR.md', '# العربية\n')
+        self.write('docs/guide-en.md', '# English guide\n')
         self.write('README_EN.md', '# English updated\n')
         self.commit()
         self.assert_mode(self.check(), 'docs-only')
@@ -111,76 +111,30 @@ class CIScope(unittest.TestCase):
         self.assertEqual(summary.strip(), 'DOCS-ONLY: Full Fresh E2E not executed; documentation scope verified.')
         self.assertNotIn('Full Fresh PASS', summary)
 
-    def test_site_markdown_and_png_are_docs_only(self):
-        for name, content in (
-            ('docs-site/index.md', '[Инструкции](guides/index.md)\n'),
-            ('docs-site/guides/index.md', '![Схема](../images/setup.png)\n'),
-            ('docs-site/images/setup.png', png(b'\xff\0\0')),
-        ):
-            self.write(name, content)
+    def test_readme_png_is_docs_only(self):
+        name = 'docs-site/assets/readme/support.png'
+        self.write(name, png(b'\xff\0\0'))
+        self.write('README.md', '![Support]('+name+')\n')
+        self.base = self.commit()
+        self.write(name, png(b'\0\0\0'))
         self.commit()
         self.assert_mode(self.check(), 'docs-only')
         self.assert_mode(self.check('push'), 'docs-only')
 
-        for name, content in (
-            ('docs-site/guides/index.md', '# Инструкции\n![Схема](../images/setup.png)\n'),
-            ('docs-site/images/setup.png', png(b'\0\0\0')),
-        ):
-            with self.subTest(name=name):
-                self.base = self.git('rev-parse', 'HEAD')
-                self.write(name, content)
-                self.commit()
-                self.assert_mode(self.check(), 'docs-only')
-
-    def test_zensical_config_and_stylesheets_are_docs_only(self):
-        cases = (
-            ('zensical.toml', '[project]\nsite_name = "Example"\n',
-             '[project]\nsite_name = "Updated"\n'),
-            ('docs-site/stylesheets/extra.css', 'body { color: black; }\n',
-             'body { color: navy; }\n'),
-        )
-        for name, original, _ in cases:
-            self.write(name, original)
-        self.base = self.commit()
-        for name, _, updated in cases:
-            with self.subTest(name=name):
-                self.git('reset', '--hard', self.base)
-                self.write(name, updated)
-                self.commit()
-                self.assert_mode(self.check(), 'docs-only')
-                self.assert_mode(self.check('push'), 'docs-only')
-
-        self.git('reset', '--hard', self.base)
-        for name, _, updated in cases:
-            self.write(name, updated)
-        self.write('README.md', '# Updated documentation\n')
+    def test_readme_png_smoke_rejects_invalid_content(self):
+        self.write('docs-site/assets/readme/support.png', b'not a png')
         self.commit()
-        self.assert_mode(self.check(), 'docs-only')
-
-        self.write('x-ui-latest.sh', '#!/bin/bash\nfalse\n')
-        self.commit()
-        self.assert_mode(self.check(), 'full')
-
-    def test_site_smoke_rejects_invalid_content(self):
-        for name, content in (
-            ('docs-site/guides/index.md', '[Несуществующая страница](missing.md)\n'),
-            ('docs-site/images/setup.png', b'not a png'),
-            ('zensical.toml', b'\xff'),
-            ('docs-site/stylesheets/extra.css', 'body {} \n'),
-        ):
-            with self.subTest(name=name):
-                self.git('reset', '--hard', self.base)
-                self.write(name, content)
-                self.commit()
-                result = self.check()
-                self.assertIn('CI MODE: docs-only', result.stdout)
-                self.assertIn('DOCS SMOKE: FAIL', result.stderr)
-                self.assertEqual(result.returncode, 1)
+        result = self.check()
+        self.assertIn('CI MODE: docs-only', result.stdout)
+        self.assertIn('DOCS SMOKE: FAIL', result.stderr)
+        self.assertEqual(result.returncode, 1)
 
     def test_mixed_and_unknown_files_require_full(self):
         for path in ('x-ui-latest.sh', 'assets/helper.py', 'tests/test_fixture.py',
                      '.github/workflows/example.yml', '.github/workflows/docs-site.yml',
-                     'docs-site/logo.svg', 'docs-site/script.js', 'docs/site.css',
+                     'docs-site/index.md', 'docs-site/stylesheets/extra.css', 'zensical.toml',
+                     'docs-site/assets/readme/banner.svg', 'docs-site/logo.svg', 'docs-site/script.js', 'docs/site.css',
+                     'README_AR.md',
                      'SECURITY.md', 'LICENSE', 'unknown.md', 'docs/run.sh', 'docs/data.yaml',
                      'assets/support/logo.svg', 'assets/support/file.bin', 'tests/ci_scope.py'):
             with self.subTest(path=path):

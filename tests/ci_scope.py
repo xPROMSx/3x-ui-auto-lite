@@ -9,8 +9,7 @@ import subprocess
 import sys
 from urllib.parse import unquote, urlsplit
 
-READMES = {'README.md', 'README_EN.md', 'README_RU.md', 'README_AR.md',
-           'README_FA.md', 'README_ES.md', 'README_TR.md', 'README_ZH_CN.md'}
+READMES = {'README.md', 'README_EN.md'}
 INSTRUCTIONS = {'AGENTS.md', 'CLAUDE.md', 'CONTRIBUTING.md'}
 
 
@@ -39,9 +38,9 @@ def changed_paths(data):
 
 def allowed(path):
     p = PurePosixPath(path)
-    return (path in READMES or path in INSTRUCTIONS or path == 'zensical.toml'
+    return (path in READMES or path in INSTRUCTIONS
             or (p.parts[0] == 'docs' and p.suffix == '.md')
-            or (p.parts[0] == 'docs-site' and p.suffix in ('.md', '.png', '.css'))
+            or (p.parts[:3] == ('docs-site', 'assets', 'readme') and p.suffix == '.png')
             or (p.parts[:2] == ('assets', 'support') and p.suffix == '.png'))
 
 
