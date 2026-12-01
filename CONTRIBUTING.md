@@ -1,16 +1,18 @@
-# Contributing to 3x-ui Auto Nginx
+# Contributing to 3X-UI AUTO LITE
+
+**Development status:** the initial AUTO NGINX snapshot is not a supported LITE installation. The existing CI and release instructions below are inherited reference procedures pending adaptation. Workflows are currently inactive in `.github/workflows.inherited/`; do not infer passing checks or configured branch protection from this document. Do not run or publish inherited release/deployment workflows.
 
 ## Development
 
-`main` is the maintained production line. Create `feat/*`, `fix/*`, `docs/*` or `chore/*` branches and open pull requests against `main`. Upstream is a reference source; do not automatically synchronize it.
+`main` is the development line for LITE; there is no production release yet. Create `feat/*`, `fix/*`, `docs/*` or `chore/*` branches and open pull requests against `main`. Upstream is a reference source; do not automatically synchronize it.
 
 Create all new PRs as **Draft**. The agent may mark its own PR **Ready for review** when implementation is complete, the final commit is pushed, necessary local checks pass, and no further changes are planned. Do not wait for long-running GitHub CI first: Full Fresh already starts automatically on every push. Waiting for Full Fresh in the working session is unnecessary; report the exact HEAD and actual **PASS**, **FAIL**, **IN PROGRESS** or **NOT RUN** states at handoff. Switching Draft to Ready does not start a new Full Fresh run. If another commit is needed, push it; no Draft round-trip is required. This permission does not authorize merge, actual tags/releases, Prepare Release dispatch, publication, Settings/Rulesets changes or VPS operations.
 
-Review product wording with the maintainer in Russian (`README.md`) first, then adapt all seven languages; Russian is the default GitHub landing page (`README.md`), and the full English adaptation is in `README_EN.md`. `README_RU.md` preserves older Russian links. Preserve exact commands, safety warnings and upstream attribution in every full translation. The maintainer has adopted `GPL-3.0-only` for original xPROMSx developments and changes. Follow the partial scope in `LICENSE` and `THIRD_PARTY_NOTICES.md`; do not claim permission to relicense inherited material. Additional attribution terms (GPL-3.0 section 7) are in docs/NOTICE.md; keep them in every document and installer screen that carries the credit.
+Do not edit, remove or rename any README or its translations without the owner's separate explicit instruction. Preserve support/donation pages, funding links and assets. Report discrepancies with the development snapshot instead of editing README independently. Preserve exact commands, safety warnings and upstream attribution in every full translation. The maintainer has adopted `GPL-3.0-only` for original xPROMSx developments and changes. Follow the partial scope in `LICENSE` and `THIRD_PARTY_NOTICES.md`; do not claim permission to relicense inherited material. Additional attribution terms (GPL-3.0 section 7) are in docs/NOTICE.md; keep them in every document and installer screen that carries the credit.
 
 ## Required checks
 
-The required checks are defined in the repository Rulesets on GitHub.
+The following inherited check contracts are a reference until LITE CI is adapted and the owner explicitly configures Rulesets. Verify actual check availability before reporting results.
 
 The ordinary checks retain their unique names and run for pushes to `main`,
 pull requests targeting `main`, and manual `workflow_dispatch`. Full Fresh runs
@@ -166,9 +168,9 @@ Never label the documentation exception as Full Fresh PASS.
 
 Every ordinary job and the final-stage check run `tests/ci_scope.py` after exact
 checkout with full history. A nonempty, reliable Git diff may use the lightweight
-mode only for the eight listed root README files, `AGENTS.md`, `CLAUDE.md`,
-`CONTRIBUTING.md`, Markdown under `docs/`, Markdown, PNG and CSS under
-`docs-site/`, PNG images under `assets/support/`, and the root `zensical.toml`.
+mode only for the Russian and English root README files, `AGENTS.md`, `CLAUDE.md`,
+`CONTRIBUTING.md`, Markdown under `docs/`, PNG images under `docs-site/assets/readme/`
+and PNG images under `assets/support/`.
 Workflows, code, tests, unknown paths/types (including JS and SVG), nonregular
 or executable files, renames/copies, and diffs containing any such change
 require full CI. A PR uses the merge-base of the event base/head; main pushes use
@@ -184,17 +186,7 @@ fail the job. The ordinary jobs and final-stage check still run the scope/smoke
 step and report what ran. In docs-only mode they skip APT installs, binary
 downloads, test suites, Docker and QEMU.
 
-The separate `Documentation website` workflow runs `zensical build --strict --clean`
-on PRs targeting `main` and on pushes to `main`, independently of the docs-only
-decision. To build locally, install `zensical==0.1.3` in a Python 3.12 virtual
-environment and run the same command from the repository root. The output goes to
-`site/`.
-
-After the repository owner approves publication, select **GitHub Actions** as
-the source in **Settings → Pages** and set the repository Actions variable
-`DOCS_PAGES_ENABLED` to `true`. Run `Documentation website` manually on `main`
-for the first deployment. Later pushes to `main` publish automatically while the
-variable is `true`.
+The shared documentation website is maintained in AUTO NGINX, outside LITE. There is no separate site build, deployment, Pages or preview configuration in this repository. Keep the existing README image paths until the owner authorizes a README change.
 
 The protected check names stay unchanged. A verified
 documentation-only final check states exactly:
@@ -283,15 +275,13 @@ GitHub account ownership. Never rewrite published history without authorization.
 
 ## Main protection
 
-The main branch protection requires PRs, the required checks and an up-to-date PR branch, with zero required external approvals. Force pushes and deletion are disallowed. Protection applies to administrators; no standing bypass actor is configured.
+The intended main protection requires PRs, the required checks and an up-to-date PR branch, with zero required external approvals. Force pushes and deletion must be disallowed; protection must apply to administrators without a standing bypass actor. This is a proposed configuration, not a statement of current GitHub Settings. Only the owner may authorize changes.
 
 Emergency recovery is an explicit maintainer action: preserve the current commit, document the incident and exact intended change, and prefer a repair PR. If CI or protection configuration itself blocks recovery, the repository owner may temporarily amend the protection settings, perform the smallest repair, immediately restore the protections, rerun all required checks and record the outcome. This is not permission for routine direct pushes or a permanently exempt automation account.
 
 ## Migration compatibility
 
-The initial main checkpoint is `e02bd9e87768afb11b7cad18fc64d77ee637c3b3`, promoted by fast-forward from `personal` after PR #5.
-
-`personal` and historical feature branches/tags/releases are preserved. Do not remove them as part of migration or routine maintenance. Old runtime paths and test identifiers are retained for Backup/Restore compatibility.
+LITE starts with a clean installation and independent Git history. AUTO NGINX is a source snapshot, not an installed-version compatibility target. Do not introduce migration/adoption of its installations or archives. Replace project-owned paths and ownership markers with LITE equivalents as a coordinated change, preserving shared upstream paths and foreign software. See THIRD_PARTY_NOTICES.md for source provenance.
 
 ## Releases
 
@@ -321,10 +311,10 @@ The workflow becomes dispatchable from `main` after merge. Do not run it, create
 Publish the prepared Draft Release only with the owner's authorization, as a stable Latest (not prerelease). The asset name is always **`x-ui-latest.sh`**. Verify all of the following before declaring the release available:
 
 - GitHub's Latest API returns the intended stable tag and lists the installer asset with `download_count`.
-- `https://github.com/xPROMSx/3x-ui-auto-nginx/releases/latest/download/x-ui-latest.sh` downloads the exact built bytes/SHA-256 and source ref.
-- `https://github.com/xPROMSx/3x-ui-auto-nginx/releases/download/v2.1.5/x-ui-latest.sh` serves that specific version; historical assets have not changed.
+- `https://github.com/xPROMSx/3x-ui-auto-lite/releases/latest/download/x-ui-latest.sh` downloads the exact built bytes/SHA-256 and source ref.
+- `https://github.com/xPROMSx/3x-ui-auto-lite/releases/download/<tag>/x-ui-latest.sh` serves the specific published LITE version; do not modify published assets.
 - The single Raw GitHub fallback from `main` is available. It is development source and is not promised to match the published release.
 
-All seven READMEs recommend only the permanent GitHub Releases Latest command openly. Its published installer pins the exact release source SHA. The only fallback is `raw.githubusercontent.com/xPROMSx/3x-ui-auto-nginx/main/x-ui-latest.sh`, hidden inside localized `<details>` with a short warning that main may differ from the latest release. Do not add CDN, version-pinned fallbacks or additional install methods. Future releases update Latest without README command edits. Do not add a download badge, telemetry or artificial downloads; a publication verification download checks integrity.
+The owner has approved Russian and English README adaptation. Until the first stable LITE release is authorized, both READMEs must state that installation is unavailable and omit installer commands. After release approval and separate README approval, document the permanent LITE GitHub Releases Latest command and one Raw GitHub development fallback. Do not add CDN, additional install methods, a download badge, telemetry or artificial downloads.
 
-User-facing project releases may include a short companion-project footer linking to [Telegram Web Proxy Manager](https://github.com/xPROMSx/3x-ui-auto-nginx#telemt-web-manager); keep it secondary to the actual release changes.
+User-facing project releases may include a short companion-project footer linking to [Telegram Web Proxy Manager](https://github.com/xPROMSx/telegram-web-proxy-manager); keep it secondary to the actual release changes.

@@ -1,5 +1,7 @@
 # Architecture
 
+**Development status:** this document currently describes the imported AUTO NGINX architecture. It is not a verified LITE installation contract. The target is one LITE hostname, RAW REALITY Vision and XHTTP, optional WARP, mandatory Security, native subscriptions, cover site, Update/Backup/Restore and shared nginx compatibility with TWPM on its own hostname. No migration from AUTO NGINX. The implementation and corresponding sections below must be adapted together; do not deploy the imported snapshot.
+
 Descriptive reference for how the project is built and deployed. Agent rules are in [AGENTS.md](../AGENTS.md); release process and local commands are in [CONTRIBUTING.md](../CONTRIBUTING.md); vulnerability reports in [SECURITY.md](../SECURITY.md).
 
 ## Purpose, sources and licensing

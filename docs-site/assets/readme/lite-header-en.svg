@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="300" viewBox="0 0 1200 300" role="img" aria-labelledby="title description" xml:lang="en">
+<title id="title">3X-UI AUTO LITE</title>
+<desc id="description">A lightweight proxy server for your VPS</desc>
+<defs>
+<linearGradient id="bg" x2="1" y2="1"><stop stop-color="#081b3c"/><stop offset=".58" stop-color="#132a65"/><stop offset="1" stop-color="#472077"/></linearGradient>
+<linearGradient id="edge" x2="1" y2="0"><stop stop-color="#23d8ff"/><stop offset=".58" stop-color="#72eecb"/><stop offset="1" stop-color="#ca6df4"/></linearGradient>
+<linearGradient id="blue" x2="1" y2="1"><stop stop-color="#477dff"/><stop offset="1" stop-color="#142d6b"/></linearGradient>
+<linearGradient id="green" x2="1" y2="1"><stop stop-color="#b9ff6c"/><stop offset="1" stop-color="#25d8df"/></linearGradient>
+<radialGradient id="glow"><stop stop-color="#1b6df5" stop-opacity=".85"/><stop offset="1" stop-color="#1b6df5" stop-opacity="0"/></radialGradient>
+</defs>
+<rect x="3" y="3" width="1194" height="294" rx="34" fill="url(#bg)" stroke="url(#edge)" stroke-width="2.5"/>
+<circle cx="142" cy="146" r="141" fill="url(#glow)"/>
+<g fill="none" stroke="#52c7fd" opacity=".22" stroke-width="1.5">
+<circle cx="132" cy="143" r="100"/><ellipse cx="132" cy="143" rx="44" ry="100"/><ellipse cx="132" cy="143" rx="100" ry="35"/><path d="M37 110h190M37 178h190M132 44v198"/>
+</g>
+<path d="M30 183C-4 139 121 62 237 70S252 196 101 235" fill="none" stroke="url(#edge)" stroke-width="7" stroke-linecap="round"/>
+<g fill="#b7faff" stroke="#46baff" stroke-width="4"><circle cx="48" cy="142" r="7"/><circle cx="133" cy="69" r="7"/><circle cx="234" cy="78" r="7"/><circle cx="102" cy="235" r="7"/></g>
+<g stroke="#86d8ff" stroke-width="2">
+<rect x="67" y="100" width="137" height="40" rx="12" fill="url(#blue)"/>
+<rect x="67" y="145" width="137" height="40" rx="12" fill="url(#blue)"/>
+<rect x="67" y="190" width="137" height="40" rx="12" fill="url(#blue)"/>
+</g>
+<g fill="#b9ff6c"><circle cx="83" cy="120" r="4.5"/><circle cx="97" cy="120" r="4.5"/><circle cx="83" cy="165" r="4.5"/><circle cx="97" cy="165" r="4.5"/><circle cx="83" cy="210" r="4.5"/><circle cx="97" cy="210" r="4.5"/></g>
+<g fill="#53d9ff"><rect x="111" y="116" width="63" height="8" rx="4"/><rect x="111" y="161" width="63" height="8" rx="4"/><rect x="111" y="206" width="63" height="8" rx="4"/></g>
+<path d="M195 119l43-16 43 16v31c0 38-25 61-43 71-18-10-43-33-43-71z" fill="#103f76" stroke="url(#green)" stroke-width="5"/>
+<path d="M225 155v-8a13 13 0 0 1 26 0v8" stroke="#cbfff4" stroke-width="6" fill="none" stroke-linecap="round"/><rect x="219" y="155" width="38" height="31" rx="7" fill="url(#green)"/><circle cx="238" cy="167" r="4" fill="#103f76"/><path d="M238 170v7" stroke="#103f76" stroke-width="4" stroke-linecap="round"/>
+<g font-family="Arial, Helvetica, sans-serif">
+<text x="309" y="112" font-size="65" font-weight="800" fill="#f3f8ff" letter-spacing="-1">3X-UI AUTO <tspan fill="url(#green)">LITE</tspan></text>
+<rect x="313" y="133" width="810" height="3" rx="1.5" fill="url(#edge)" opacity=".8"/>
+<text x="313" y="181" font-size="36" font-weight="600" fill="#e1edff">A lightweight proxy server for your VPS</text>
+<g fill="#a6c8ef" font-size="17" font-weight="700" letter-spacing="1.1"><text x="314" y="240">REALITY</text><circle cx="417" cy="234" r="3" fill="#72eecb"/><text x="433" y="240">XHTTP</text><circle cx="523" cy="234" r="3" fill="#72eecb"/><text x="539" y="240">SECURITY</text><circle cx="659" cy="234" r="3" fill="#72eecb"/><text x="675" y="240">BACKUP / RESTORE</text></g>
+</g>
+</svg>
