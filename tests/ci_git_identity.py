@@ -29,7 +29,7 @@ def git(repo, *args):
 
 def approved(name, email):
     if name in ('Proms', 'xPROMSx') or email == MAINTAINER_EMAIL:
-        return name in ('Proms', 'xPROMSx') and email == MAINTAINER_EMAIL
+        return name == 'xPROMSx' and email == MAINTAINER_EMAIL
     if name == 'GitHub' and email == 'noreply@github.com':
         return True
     match = NOREPLY.fullmatch(email)

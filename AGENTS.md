@@ -10,8 +10,8 @@ Do not edit AGENTS.md or CLAUDE.md unless the owner's task says so.
   Detect corruption, wrong OS or wrong architecture. Do not defend against a hostile archive author.
 - The goal is: it works, and it is easy to maintain. Fewer lines beat more checks.
 - XRAY AUTO LITE is an independent project for a clean personal Xray-core proxy installation without a web panel or database. The approved target architecture and scope are in docs/ARCHITECTURE.md. Do not manage unrelated software.
-- The imported AUTO NGINX snapshot is development material, not a supported LITE installation. Do not install it or publish a LITE release until its isolation and acceptance are complete.
-- No migration, adoption, Update or Restore of AUTO NGINX installations or archives. Give LITE its own ownership identity and refuse conflicting installations before destructive changes; preserve other applications and SSH. Keep TWPM compatibility through shared nginx routing without taking ownership of TWPM resources.
+- The original AUTO NGINX snapshot in Git history is development reference only. Do not run it or publish a LITE release before acceptance.
+- No migration, adoption, Update or Restore of AUTO NGINX installations or archives. Installation is an unconditional full rebuild of the proxy stack on a dedicated VPS; no detection-based refusal or YES confirmation for previous proxy installations. Give LITE its own identity and preserve unrelated resources and SSH. Keep TWPM compatibility through shared nginx routing without taking ownership of TWPM resources.
 
 ## 2. Simplicity rules (highest priority, above "be careful")
 
@@ -41,9 +41,9 @@ Do not edit AGENTS.md or CLAUDE.md unless the owner's task says so.
 - Secrets (panel credentials, client UUIDs, keys, tokens, subscription URLs, Backup contents)
   never go to logs, argv, commits, PR text or screenshots. The repository is public.
 - Private files stay private (0600 / 0700, root-owned).
-- Backup archive integrity, SQLite quick_check while the inherited SQLite code exists, nginx -t before replacing config,
+- Backup archive integrity, nginx -t before replacing config,
   restoring previous service states on failure, minimal tar path hygiene (no "..", no absolute paths).
-- Installation is destructive: never run it on the development machine.
+- Installation is destructive and does not ask for confirmation: never run it on the development machine.
 - Never touch a production VPS.
 
 ## 4. Workflow
@@ -66,7 +66,7 @@ Do not edit AGENTS.md or CLAUDE.md unless the owner's task says so.
 - Tests: run through tests/run_ci.py only (never unittest discover). Register every new test class
   and run --check-completeness. Exact commands are in CONTRIBUTING.md.
 - CI, required checks and protected job names: see CONTRIBUTING.md.
-- Changes to tests and workflows always run full CI once the LITE workflows are adapted and active. Until then, report unavailable checks as NOT RUN or BLOCKED. Do not activate inherited publication workflows.
+- Changes to tests and workflows run all active LITE CI checks. Expand CI with implemented contracts; report unavailable checks as NOT RUN or BLOCKED. Do not activate inherited publication workflows.
 - Report honestly: exact HEAD, CI state per job as PASS / FAIL / IN PROGRESS / NOT RUN,
   what was read, what was not, which test level the change needs
   (0: CI only; 1: one command on a ready test server; 2: full clean-VPS test).
@@ -75,11 +75,11 @@ Do not edit AGENTS.md or CLAUDE.md unless the owner's task says so.
 
 - Project-owned assets follow one selected ref (PROJECT_REF: main, a 40-hex SHA, or vX.Y.Z tag).
   No per-file fallback to main.
-- Component versions must have one source of truth. The inherited panel-version contract is reference material only; adapt version selection together with the Xray-only implementation.
+- Component versions must have one source of truth. Select versions together with the Xray-only implementation.
 - Keep attribution and licenses (lineage GFW4Fun/x-ui-pro -> mozaroc/x-ui-pro -> mozaroc/3x-ui-pro, MHSanaei/3x-ui, LibreSpeed LGPL, GPL-3.0-only notices, additional terms in docs/NOTICE.md). Keep the credit line from docs/NOTICE.md in the installer start screen and main menu.
 - The documentation website is shared with AUTO NGINX and maintained outside this repository. Do not copy website source, a site builder, Pages/preview/deployment workflows or LITE-specific website infrastructure into LITE. Keep technical documentation, README graphics and support pages here. For any shared-site contributions preserve original publication URLs and applicable authorship notices; see docs/NOTICE.md.
 - For procedural website guides, explain the goal and expected result, then prerequisites, steps in execution order and a concrete success check. Give direct links to alternative scenarios near the beginning. Each independent scenario must be usable from preparation to verification without switching to another scenario; shared prerequisites and a clearly linked common verification are fine when genuinely identical. Put warnings and required commands before the actions they concern. State the machine and account for commands and the exact UI labels. Separate optional maintenance and rollback from the normal success path. Re-read the final guide as a novice before reporting completion. Preserve existing public anchors and attribution.
-- The old installer identifiers are not LITE compatibility contracts. Replace project-owned identities consistently across code, Backup/Restore, Update and tests; do not rename foreign resources or shared upstream paths indiscriminately.
+- Use LITE-owned identities consistently across code, Backup/Restore, Update and tests; do not rename foreign resources or shared upstream paths indiscriminately.
 - Do not modify, delete, rename or translate any README or localized README without the owner's separate explicit instruction. General documentation, cleanup or refactoring permission is not README permission. Preserve donation/support pages, funding configuration, links and resources. Report outdated README claims rather than editing them.
 - Architecture description: docs/ARCHITECTURE.md. Release process and local commands: CONTRIBUTING.md.
   Vulnerability reports: SECURITY.md.

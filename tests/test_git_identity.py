@@ -22,7 +22,7 @@ class GitIdentity(unittest.TestCase):
         return subprocess.check_output(['git', *args], cwd=self.repo, env=env,
                                        input=input, stderr=subprocess.PIPE).decode().strip()
 
-    def commit(self, author=('Proms', checker.MAINTAINER_EMAIL), committer=None):
+    def commit(self, author=('xPROMSx', checker.MAINTAINER_EMAIL), committer=None):
         committer = committer or author
         env = dict(os.environ, GIT_AUTHOR_NAME=author[0], GIT_AUTHOR_EMAIL=author[1],
                    GIT_COMMITTER_NAME=committer[0], GIT_COMMITTER_EMAIL=committer[1])
@@ -37,7 +37,7 @@ class GitIdentity(unittest.TestCase):
                               PR_HEAD_SHA=self.git('rev-parse', 'HEAD') if head is None else head),
                               capture_output=True, text=True, timeout=20)
 
-    def test_maintainer_aliases_and_historical_commits(self):
+    def test_maintainer_identity_and_historical_commits(self):
         self.commit()
         self.commit(('xPROMSx', checker.MAINTAINER_EMAIL))
         result = self.run_check()
@@ -63,7 +63,7 @@ class GitIdentity(unittest.TestCase):
             with self.subTest(role=role):
                 self.git('reset', '--hard', self.base)
                 private = ('Private Fixture', 'private@example.invalid')
-                public = ('Proms', checker.MAINTAINER_EMAIL)
+                public = ('xPROMSx', checker.MAINTAINER_EMAIL)
                 sha = self.commit(private if role == 'author' else public,
                                   private if role == 'committer' else public)
                 result = self.run_check()
@@ -74,7 +74,8 @@ class GitIdentity(unittest.TestCase):
                 self.assertNotIn(private[1], result.stdout + result.stderr)
 
     def test_wrong_alias_email_and_non_noreply_bot_are_rejected(self):
-        for identity in [('Proms', '12345+fixture-user@users.noreply.github.com'),
+        for identity in [('Proms', checker.MAINTAINER_EMAIL),
+                         ('xPROMSx', '12345+fixture-user@users.noreply.github.com'),
                          ('fixture-user', checker.MAINTAINER_EMAIL),
                          ('github-actions[bot]', 'bot@example.invalid'),
                          ('GitHub', 'web@example.invalid')]:
@@ -97,8 +98,8 @@ class GitIdentity(unittest.TestCase):
         self.assertNotEqual(self.run_check(base=head).returncode, 0)
         self.assertNotEqual(self.run_check(base=head, head=self.base).returncode, 0)
         tree = self.git('rev-parse', 'HEAD^{tree}')
-        env = dict(os.environ, GIT_AUTHOR_NAME='Proms', GIT_AUTHOR_EMAIL=checker.MAINTAINER_EMAIL,
-                   GIT_COMMITTER_NAME='Proms', GIT_COMMITTER_EMAIL=checker.MAINTAINER_EMAIL)
+        env = dict(os.environ, GIT_AUTHOR_NAME='xPROMSx', GIT_AUTHOR_EMAIL=checker.MAINTAINER_EMAIL,
+                   GIT_COMMITTER_NAME='xPROMSx', GIT_COMMITTER_EMAIL=checker.MAINTAINER_EMAIL)
         unrelated = self.git('commit-tree', tree, input=b'unrelated\n', env=env)
         self.assertNotEqual(self.run_check(base=unrelated).returncode, 0)
 
