@@ -13,6 +13,7 @@ import tempfile
 import threading
 import time
 import uuid
+from urllib.parse import parse_qs, urlsplit
 
 STATE = Path('/etc/xray-auto-lite/state.json')
 XRAY = '/usr/local/lib/xray-auto-lite/xray'
@@ -41,6 +42,19 @@ def seed():
         '-keyout', str(FOREIGN_CERT.parent / 'privkey.pem'), '-out', str(FOREIGN_CERT),
         '-subj', '/CN=foreign.lite.example')
     FOREIGN_CERT.with_suffix('.sha256').write_text(hashlib.sha256(FOREIGN_CERT.read_bytes()).hexdigest())
+    nginx = Path('/etc/nginx')
+    for name in ('sites-available', 'sites-enabled', 'stream-enabled', 'snippets'):
+        (nginx / name).mkdir(exist_ok=True)
+    (nginx / 'admin-http.inc').write_text('server { listen 127.0.0.1:18088; return 200 "foreign active"; }\n')
+    (nginx / 'nginx.conf').write_text(
+        'user nginx;\nworker_processes 2;\npid /run/nginx.pid;\nevents {}\n'
+        'http {\n include /etc/nginx/mime.types;\n include admin-http.inc;\n include sites-enabled/*;\n}\n'
+        'stream { include /etc/nginx/stream-enabled/*.conf; }\n')
+    managed = nginx / 'sites-available/old.lite.example'
+    managed.write_text('server { listen 127.0.0.1:18089; include /etc/nginx/snippets/includes.conf; }\n')
+    (nginx / 'sites-enabled' / managed.name).symlink_to(managed)
+    (nginx / 'snippets/includes.conf').write_text('return 200 "old managed";\n')
+    (nginx / 'stream-enabled/stream.conf').write_text('upstream xray {\n server 127.0.0.1:8443;\n}\n')
 
 
 def tls(domain, *, h2=False):
@@ -72,26 +86,43 @@ def cover(domain, role):
     assert f'location: /{section}/'.encode() in headers
 
 
-@contextmanager
-def client(state, role, wrong_uuid=False):
-    details = state[role]
-    user = {'id': str(uuid.uuid4()) if wrong_uuid else state['client']['uuid'], 'encryption': 'none'}
+def outbound(uri, role, wrong_uuid=False):
+    parsed = urlsplit(uri)
+    query = parse_qs(parsed.query, strict_parsing=True)
+    def param(key):
+        value, = query[key]
+        return value
+
+    assert parsed.scheme == 'vless' and parsed.port == 443
+    assert parsed.hostname == f'{role}.lite.example' and param('sni') == parsed.hostname
+    user = {'id': str(uuid.uuid4() if wrong_uuid else uuid.UUID(parsed.username)),
+            'encryption': param('encryption')}
+    assert user['encryption'] == 'none' and param('fp') == 'firefox'
+    stream = {'network': param('type'), 'security': param('security')}
     if role == 'reality':
-        user['flow'] = 'xtls-rprx-vision'
-        stream = {'network': 'tcp', 'security': 'reality', 'realitySettings': {
-            'serverName': details['domain'], 'fingerprint': 'firefox',
-            'password': details['public_key'], 'shortId': details['short_id']}}
+        assert (stream['network'], stream['security']) == ('tcp', 'reality')
+        user['flow'] = param('flow')
+        assert user['flow'] == 'xtls-rprx-vision'
+        stream['realitySettings'] = {'serverName': param('sni'), 'fingerprint': param('fp'),
+                                     'password': param('pbk'), 'shortId': param('sid')}
     else:
-        stream = {'network': 'xhttp', 'security': 'tls', 'tlsSettings': {
-            'serverName': details['domain'], 'fingerprint': 'firefox', 'alpn': ['h2']},
-            'xhttpSettings': {'path': details['path'], 'mode': 'stream-one'}}
+        assert (stream['network'], stream['security']) == ('xhttp', 'tls')
+        assert (param('alpn'), param('mode')) == ('h2', 'stream-one')
+        stream['tlsSettings'] = {'serverName': param('sni'), 'fingerprint': param('fp'),
+                                 'alpn': param('alpn').split(',')}
+        stream['xhttpSettings'] = {'path': param('path'), 'mode': param('mode')}
+    return {'protocol': parsed.scheme, 'streamSettings': stream,
+            'settings': {'vnext': [{'address': parsed.hostname, 'port': parsed.port, 'users': [user]}]}}
+
+
+@contextmanager
+def client(uri, role, wrong_uuid=False):
     with socket.socket() as reserve:
         reserve.bind(('127.0.0.1', 0))
         port = reserve.getsockname()[1]
     config = {'log': {'loglevel': 'none'}, 'inbounds': [{
         'listen': '127.0.0.1', 'port': port, 'protocol': 'socks'}],
-        'outbounds': [{'protocol': 'vless', 'streamSettings': stream,
-                       'settings': {'vnext': [{'address': '127.0.0.1', 'port': 443, 'users': [user]}]}}]}
+        'outbounds': [outbound(uri, role, wrong_uuid)]}
     with tempfile.NamedTemporaryFile(mode='w', suffix='.json') as out:
         json.dump(config, out)
         out.flush()
@@ -115,7 +146,7 @@ def client(state, role, wrong_uuid=False):
             process.wait(timeout=10)
 
 
-def transports(state, roles):
+def transports(uris, roles):
     payload = os.urandom(2 * 1024 * 1024)
 
     class Origin(BaseHTTPRequestHandler):
@@ -142,11 +173,11 @@ def transports(state, roles):
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            for role in roles:
-                with client(state, role) as curl:
+            for role, uri in zip(roles, uris, strict=True):
+                with client(uri, role) as curl:
                     assert hashlib.sha256(run(*curl).stdout).digest() == hashlib.sha256(payload).digest()
                     assert run(*curl, '--data-binary', '@-', data=payload).stdout == hashlib.sha256(payload).hexdigest().encode()
-                with client(state, role, wrong_uuid=True) as curl:
+                with client(uri, role, wrong_uuid=True) as curl:
                     assert run(*curl, check=False).returncode != 0
         finally:
             server.shutdown()
@@ -161,6 +192,8 @@ def verify(profile, sha, reboot):
     assert STATE.stat().st_mode & 0o777 == 0o600 and STATE.stat().st_uid == 0
     run('systemctl', 'is-enabled', UNIT, 'nginx.service', 'certbot.timer')
     run('systemctl', 'is-active', UNIT, 'nginx.service', 'certbot.timer')
+    assert run('curl', '--noproxy', '*', '-fsS', 'http://127.0.0.1:18088/').stdout == b'foreign active'
+    assert run('curl', '--noproxy', '*', '-fsS', 'http://127.0.0.1:18089/', check=False).returncode == 7
     status = run('ufw', 'status', env={**os.environ, 'LC_ALL': 'C'}).stdout
     assert b'Status: active' in status and b'2222/tcp' in status
     for name, value in FOREIGN.items():
@@ -183,7 +216,18 @@ def verify(profile, sha, reboot):
         tls(state[role]['domain'], h2=role == 'xhttp')
     if reboot:
         return
-    transports(state, roles)
+    # The client input comes exclusively from the manager output over SSH stdin.
+    transports(sys.stdin.read().splitlines(), roles)
+    run('systemctl', 'kill', '--kill-who=main', '--signal=SIGKILL', UNIT)
+    for _ in range(60):
+        replacement = run('systemctl', 'show', '-p', 'MainPID', '--value', UNIT).stdout.strip().decode()
+        if replacement not in ('0', pid) and run('systemctl', 'is-active', '--quiet', UNIT, check=False).returncode == 0:
+            break
+        time.sleep(.2)
+    else:
+        raise RuntimeError('systemd did not replace the killed Xray process')
+    invocation = run('systemctl', 'show', '-p', 'NRestarts', '--value', UNIT).stdout
+    assert int(invocation) > 0
     run('systemctl', 'stop', UNIT)
     try:
         for role in roles:

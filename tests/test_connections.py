@@ -10,6 +10,14 @@ connections = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(connections)
 
 
+def fixture(module):
+    path = MODULE.parents[2] / 'tests' / 'fresh' / f'{module}.py'
+    spec = importlib.util.spec_from_file_location(module, path)
+    result = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(result)
+    return result
+
+
 class Connections(unittest.TestCase):
     def test_links_match_selected_transports_and_saved_identity(self):
         client = 'a7d00195-6f9d-4c62-9a7d-f26a50620d47'
@@ -42,3 +50,25 @@ class Connections(unittest.TestCase):
                     self.assertEqual(params['path'], [xhttp['path']])
                     self.assertIn('%2Fhello+world%2F', parsed.query)
             self.assertEqual(urls, connections.links(state))
+
+
+    def test_fresh_client_uses_the_export_and_changes_only_uuid_for_negative_probe(self):
+        client = 'a7d00195-6f9d-4c62-9a7d-f26a50620d47'
+        state = {'client': {'uuid': client},
+                 'xhttp': {'domain': 'xhttp.lite.example', 'path': '/endpoint+literal/'}}
+        uri, = connections.links(state)
+        probe = fixture('probe')
+        exported = probe.outbound(uri, 'xhttp')
+        changed = probe.outbound(uri, 'xhttp', wrong_uuid=True)
+        self.assertEqual(exported['streamSettings']['xhttpSettings']['path'], state['xhttp']['path'])
+        self.assertEqual(exported['streamSettings']['xhttpSettings']['mode'], 'stream-one')
+        identity = changed['settings']['vnext'][0]['users'][0]
+        self.assertNotEqual(identity['id'], client)
+        identity['id'] = client
+        self.assertEqual(exported, changed)
+
+    def test_fresh_failure_output_keeps_only_safe_component_and_exit(self):
+        failure = fixture('acceptance').installer_failure
+        payload = (b'vless://test-uuid@example.test/?path=%2Fsecret\n'
+                   b'XRAY AUTO LITE: Xray staged config.json (exit 23): secret content\n')
+        self.assertEqual(failure(payload), 'Xray staged configuration (component exit 23)')

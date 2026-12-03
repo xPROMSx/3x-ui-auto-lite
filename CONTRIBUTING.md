@@ -10,7 +10,7 @@ Use repository-local Git identity xPROMSx <102687702+xPROMSx@users.noreply.githu
 
 ## Tests
 
-LITE CI runs on Draft PRs to main, pushes to main and manual dispatch with read-only permissions. Foundation validates commit identity, shell and workflow syntax, test completeness, common cover content and nonroot tests. The six Covers jobs each render and verify 432 combinations. The three Fresh jobs perform one installation each using KVM guests, real systemd and UFW, and Pebble HTTP-01. The mapping is Ubuntu 24.04 / REALITY, Ubuntu 26.04 / both, and Debian 13 / XHTTP. The VM harness requires hosted KVM and has no TCG fallback. Guest logs, credentials and certificate keys stay in the temporary working directory and are not uploaded.
+LITE CI runs on Draft PRs to main, pushes to main and manual dispatch with read-only permissions. Foundation validates commit identity, shell and workflow syntax, test completeness, common cover content and nonroot tests. The six Covers jobs each render and verify 432 combinations. The three Fresh jobs perform one installation each using KVM guests, real systemd and UFW, and Pebble HTTP-01. The mapping is Ubuntu 24.04 / REALITY, Ubuntu 26.04 / both, and Debian 13 / XHTTP. The VM harness requires hosted KVM and has no TCG fallback. Fresh verifies the pinned Pebble archive before starting the ACME and DNS fixtures. It uses the emitted client links via SSH stdin. CI reports the phase, component and exit status on failure where available. Raw guest logs, credentials and certificate keys stay in the temporary working directory and are not uploaded.
 
 On a development machine, run only safe tests (not an installer):
 

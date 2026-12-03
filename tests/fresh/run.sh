@@ -10,12 +10,16 @@ workspace=$(git rev-parse --show-toplevel)
 sha=$(git rev-parse HEAD)
 work=$(mktemp -d)
 container=
+pebble_pid= dns_pid=
 cleanup() {
-    docker rm -f lite-pebble >/dev/null 2>&1 || true
+    for pid in "$pebble_pid" "$dns_pid"; do
+        if [[ -n $pid ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
+    done
     if [[ -n $container ]]; then docker rm -f "$container" >/dev/null 2>&1 || true; fi
     sudo rm -rf -- "$work"
 }
 trap cleanup EXIT
+trap 'rc=$?; echo "Fresh fixture preparation failed at run.sh:$LINENO (exit $rc)" >&2' ERR
 
 rootfs=${LITE_ROOTFS_CACHE:-"$work/rootfs.tar"}
 if [[ ! -s $rootfs ]]; then
@@ -37,16 +41,33 @@ ssh-keygen -q -t ed25519 -N '' -f "$work/ssh"
 mkdir "$work/pebble"
 openssl req -x509 -newkey rsa:2048 -nodes -days 2 -keyout "$work/pebble/acme.key" \
     -out "$work/pebble/acme.crt" -subj /CN=10.0.2.2 -addext 'subjectAltName=IP:10.0.2.2' >/dev/null 2>&1
-cat > "$work/pebble/pebble.json" <<'PEBBLE'
-{"pebble":{"listenAddress":"0.0.0.0:14000","managementListenAddress":"0.0.0.0:15000",
-"certificate":"/fixture/acme.crt","privateKey":"/fixture/acme.key","httpPort":18080,"tlsPort":18443,"retryAfter":{"authz":1,"order":1}}}
+pebble_dir=$work/pebble
+pebble_version=v2.10.1
+pebble_sha=4f2fcb5bca8c85c9cf73ad140fccfc0d2be40bd81ab99879c79b7b8a0b4f70ed
+curl -q -fsSL --retry 3 --connect-timeout 15 --max-time 180 \
+    "https://github.com/letsencrypt/pebble/releases/download/$pebble_version/pebble-linux-amd64.tar.gz" \
+    -o "$pebble_dir/archive"
+printf '%s  %s\n' "$pebble_sha" "$pebble_dir/archive" | sha256sum --check
+tar -xOf "$pebble_dir/archive" pebble-linux-amd64/linux/amd64/pebble > "$pebble_dir/pebble"
+chmod 0700 "$pebble_dir/pebble"
+cat > "$pebble_dir/pebble.json" <<PEBBLE
+{"pebble":{"listenAddress":"0.0.0.0:14000","managementListenAddress":"127.0.0.1:15000",
+"certificate":"$pebble_dir/acme.crt","privateKey":"$pebble_dir/acme.key","httpPort":18080,"tlsPort":18443,"retryAfter":{"authz":1,"order":1}}}
 PEBBLE
-docker run -d --name lite-pebble --network host \
-    --add-host reality.lite.example:127.0.0.1 --add-host xhttp.lite.example:127.0.0.1 \
-    -e PEBBLE_VA_NOSLEEP=1 -e PEBBLE_AUTHZREUSE=0 \
-    -v "$work/pebble:/fixture:ro" ghcr.io/letsencrypt/pebble:v2.10.3 -config /fixture/pebble.json >/dev/null
-curl -fsS --noproxy '*' --cacert "$work/pebble/acme.crt" --retry 10 --retry-connrefused \
-    --connect-to 10.0.2.2:15000:127.0.0.1:15000 https://10.0.2.2:15000/roots/0 -o "$work/issuer.crt"
+python3 tests/fresh/fixtures.py > "$work/dns.private.log" 2>&1 &
+dns_pid=$!
+env -u PEBBLE_VA_ALWAYS_VALID PEBBLE_VA_NOSLEEP=1 PEBBLE_AUTHZREUSE=0 PEBBLE_WFE_NONCEREJECT=0 \
+    "$pebble_dir/pebble" -config "$pebble_dir/pebble.json" -dnsserver 127.0.0.1:1053 \
+    > "$work/pebble.private.log" 2>&1 &
+pebble_pid=$!
+for port in 14000 15000; do
+    endpoint=dir
+    output=/dev/null
+    if [[ $port == 15000 ]]; then endpoint=roots/0; output=$work/issuer.crt; fi
+    curl -fsS --noproxy '*' --cacert "$pebble_dir/acme.crt" --retry 10 --retry-connrefused --retry-max-time 20 \
+        --connect-timeout 2 --max-time 5 --connect-to "10.0.2.2:$port:127.0.0.1:$port" "https://10.0.2.2:$port/$endpoint" -o "$output"
+done
+kill -0 "$dns_pid" "$pebble_pid"
 
 sudo bash -s -- "$work" "$workspace" "$version" <<'ROOT'
 set -euo pipefail
@@ -62,6 +83,7 @@ install -m 0600 "$work/ssh.pub" "$root/root/.ssh/authorized_keys"
 printf 'PermitRootLogin prohibit-password\nPort 2222\n' > "$root/etc/ssh/sshd_config.d/lite.conf"
 printf 'server = https://10.0.2.2:14000/dir\n' > "$root/etc/letsencrypt/cli.ini"
 printf 'lite-fresh\n' > "$root/etc/hostname"
+printf '127.0.0.1 reality.lite.example xhttp.lite.example\n' >> "$root/etc/hosts"
 printf '/dev/vda / ext4 defaults 0 1\n' > "$root/etc/fstab"
 printf 'nameserver 10.0.2.3\n' > "$root/etc/lite-resolv.conf"
 ln -sf lite-resolv.conf "$root/etc/resolv.conf"

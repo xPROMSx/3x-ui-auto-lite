@@ -139,7 +139,7 @@ def xray_config(state):
             'sniffing': {'enabled': True, 'destOverride': ['http', 'tls'], 'routeOnly': True},
         })
     return {
-        'log': {'loglevel': 'warning'}, 'inbounds': inbounds,
+        'log': {'access': 'none', 'loglevel': 'error'}, 'inbounds': inbounds,
         'outbounds': [{'tag': 'direct', 'protocol': 'freedom'},
                       {'tag': 'blocked', 'protocol': 'blackhole'}],
         'routing': {'domainStrategy': 'IPIfNonMatch', 'rules': [

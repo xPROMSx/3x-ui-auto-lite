@@ -7,7 +7,6 @@ import argparse
 from contextlib import contextmanager, closing
 import hashlib
 import ipaddress
-import json
 import os
 from pathlib import Path
 import pwd
@@ -31,11 +30,11 @@ STATE = Path('/etc/xray-auto-lite')
 RUNTIME = Path('/etc/xray-auto-lite-runtime')
 NGINX = Path('/etc/nginx')
 NGINX_MAIN = NGINX / 'nginx.conf'
-NGINX_ORIGINAL = NGINX / 'xray-auto-lite-previous.conf'
 NGINX_HTTP = NGINX / 'xray-auto-lite-http.inc'
 NGINX_STREAM = NGINX / 'xray-auto-lite-stream.inc'
 UNIT = Path('/etc/systemd/system/xray-auto-lite.service')
 TMPFILES = Path('/etc/tmpfiles.d/xray-auto-lite.conf')
+SOCKET_DIR = Path('/run/xray-auto-lite-socket')
 MANAGER = Path('/usr/local/sbin/xray-auto-lite')
 HOOK = Path('/etc/letsencrypt/renewal-hooks/deploy/xray-auto-lite')
 WEB = Path('/var/www/xray-auto-lite')
@@ -242,48 +241,65 @@ def ipv6_available():
         return False
 
 
-def nginx_main(http, stream, ignored):
-    sites = ''.join(f'    include {site};\n' for site in sorted((NGINX / 'sites-enabled').iterdir())
-                    if site.is_file() and site not in ignored) if (NGINX / 'sites-enabled').is_dir() else ''
-    return f"""# XRAY AUTO LITE
-user nginx;
-worker_processes auto;
-pid /run/nginx.pid;
-error_log /var/log/nginx/error.log warn;
-events {{ worker_connections 1024; }}
-http {{
-    include /etc/nginx/mime.types;
-    default_type application/octet-stream;
-    log_format main '$remote_addr - $remote_user [$time_local] "$request" '
-                    '$status $body_bytes_sent "$http_referer" '
-                    '"$http_user_agent" "$http_x_forwarded_for"';
-    server_names_hash_bucket_size 272;
-    sendfile on;
-    include /etc/nginx/conf.d/*.conf;
-{sites}    include {http};
-}}
-stream {{ include {stream}; }}
-"""
+def legacy_nginx_paths():
+    legacy = set()
+    enabled = NGINX / 'sites-enabled'
+    router = NGINX / 'stream-enabled/stream.conf'
+    if router.is_file() and 'upstream xray {' in router.read_text():
+        legacy.add(router)
+    if enabled.is_dir():
+        for site in enabled.iterdir():
+            if not (site.is_symlink() and site.resolve().parent == NGINX / 'sites-available' and site.is_file()):
+                continue
+            content = site.read_text()
+            if (content.startswith('# Managed by 3x-ui Auto Nginx:')
+                    or re.search(r'\binclude\s+(?:/etc/nginx/)?snippets/includes\.conf\s*;', content)
+                    or (router in legacy and site.name in ('80.conf', '00-maps.conf')
+                        and ('/var/www/acme' in content or 'limit_req_zone' in content or 'map ' in content))):
+                legacy.add(site)
+    return legacy
 
 
-def apply_nginx(stage, state, tls, ignored):
+def nginx_main(http, stream, ignored, source=None):
+    # Start with the installed configuration, as AUTO NGINX did. Replace only
+    # the known router and loader directives and insert our two includes.
+    config = NGINX_MAIN.read_text() if source is None else source
+    config = re.sub(r'(?m)^[ \t]*load_module[ \t]+(?:/usr/lib/nginx/)?modules/ngx_stream_module\.so[ \t]*;[ \t]*\n?', '', config)
+    for path in ignored:
+        relative = path.relative_to(NGINX)
+        alternate = NGINX / 'sites-available' / path.name if relative.parent.name == 'sites-enabled' else path
+        targets = '|'.join(re.escape(str(value)) for value in (path, relative, alternate, alternate.relative_to(NGINX)))
+        config = re.sub(r'\binclude[ \t]+(?:' + targets + r')[ \t]*;', '', config)
+    for name in (NGINX_HTTP.name, NGINX_STREAM.name):
+        config = re.sub(r'(?m)^[ \t]*include[ \t]+(?:/etc/nginx/)?' + re.escape(name) + r'[ \t]*;\n', '', config)
+    config = re.sub(r'(?m)^(\s*http\s*\{)', lambda m: f'{m[1]}\n include {http};\n', config, count=1)
+    config, inserted = re.subn(r'(?m)^(\s*stream\s*\{)',
+                               lambda m: f'{m[1]}\n include {stream};\n',
+                               config, count=1)
+    if not inserted:
+        config += f'\nstream {{\n include {stream};\n}}\n'
+    return config
+
+
+def apply_nginx(stage, state, tls, ignored, source=None):
     http = stage / 'nginx-http.inc'
     stream = stage / 'nginx-stream.inc'
-    main = stage / 'nginx.conf'
     ipv6 = ipv6_available()
     write(http, nginx_http(state, ipv6, tls), 0o600)
     write(stream, nginx_stream(state, ipv6, tls))
-    write(main, nginx_main(http, stream, ignored))
-    # Check live foreign includes with the staged files, without dumping the XHTTP route.
-    result = subprocess.run(['nginx', '-t', '-c', main, '-e', 'stderr'], text=True, capture_output=True)
+    # Resolve relative administrative includes against the live config directory.
+    with tempfile.NamedTemporaryFile(dir=NGINX_MAIN.parent, prefix='.lite-nginx-', mode='w') as main:
+        main.write(nginx_main(http, stream, ignored, source))
+        main.flush()
+        result = subprocess.run(['nginx', '-t', '-c', main.name, '-e', 'stderr'], text=True, capture_output=True)
     if result.returncode:
         reason = result.stderr.strip()
         if 'xhttp' in state:
             reason = reason.replace(state['xhttp']['path'], '[XHTTP path]')
-        raise RuntimeError(f'Nginx staged {"TLS" if tls else "HTTP-01"} configuration: {reason}')
+        raise RuntimeError(f'Nginx staged {"TLS" if tls else "HTTP-01"} configuration (exit {result.returncode}): {reason}')
     write(NGINX_HTTP, http.read_text(), 0o600)
     write(NGINX_STREAM, stream.read_text())
-    write(NGINX_MAIN, nginx_main(NGINX_HTTP, NGINX_STREAM, ignored))
+    write(NGINX_MAIN, nginx_main(NGINX_HTTP, NGINX_STREAM, ignored, source))
     systemctl('restart', 'nginx.service')
 
 
@@ -294,7 +310,7 @@ def certificate(domain):
         private=True, label=f'ACME HTTP-01 for {domain} (see /var/log/letsencrypt/letsencrypt.log)')
 
 
-def service_files(xhttp):
+def service_files(xhttp, nginx_group='nginx'):
     write(UNIT, f"""[Unit]
 Description=XRAY AUTO LITE
 After=network.target systemd-tmpfiles-setup.service
@@ -306,18 +322,18 @@ Group={WORKER}
 Environment=XRAY_LOCATION_ASSET={LIB}
 ExecStart={LIB}/xray run -config {RUNTIME}/config.json
 NoNewPrivileges=true
-StandardOutput=null
-StandardError=null
+Restart=on-failure
+RestartSec=1s
 
 [Install]
 WantedBy=multi-user.target
 """)
     if xhttp:
-        write(TMPFILES, f'd /run/xray-auto-lite-socket 2750 {WORKER} nginx -\n')
+        write(TMPFILES, f'd /run/xray-auto-lite-socket 2750 {WORKER} {nginx_group} -\n')
         run('systemd-tmpfiles', '--create', TMPFILES.name)
     else:
         TMPFILES.unlink(missing_ok=True)
-        remove(Path('/run/xray-auto-lite-socket'))
+        remove(SOCKET_DIR)
     systemctl('daemon-reload')
 
 
@@ -328,7 +344,7 @@ def wait_xray(domains):
         family, address = listeners[role]
         for _ in range(50):
             if not active(SERVICE):
-                raise RuntimeError(f'{SERVICE} exited before opening its {role} listener')
+                raise RuntimeError(f'{SERVICE} exited before opening its {role} listener (see journalctl -u {SERVICE})')
             try:
                 with closing(socket.socket(family, socket.SOCK_STREAM)) as conn:
                     conn.settimeout(0.5)
@@ -353,20 +369,40 @@ def applying(stage, paths):
     try:
         yield
     except BaseException:
-        for i, path in enumerate(paths):
+        def restore(action, operation, *args):
+            try:
+                operation(*args)
+            except Exception as error:
+                print(f'XRAY AUTO LITE rollback: {action}: {error}', file=sys.stderr)
+
+        if UNIT.exists():
+            restore(f'stop {SERVICE}', systemctl, 'stop', SERVICE)
+            if not before[SERVICE][1]:
+                restore(f'disable {SERVICE}', systemctl, 'disable', SERVICE)
+            restore(f'remove {SOCKET_DIR}', remove, SOCKET_DIR)
+
+        def restore_path(path, backup):
             remove(path)
-            backup = backups / str(i)
             if backup.exists() or backup.is_symlink():
                 run('cp', '-a', '--', backup, path)
-        systemctl('daemon-reload')
+
+        for i, path in enumerate(paths):
+            restore(f'restore {path}', restore_path, path, backups / str(i))
+        restore('reload systemd unit definitions', systemctl, 'daemon-reload')
         if TMPFILES.exists():
-            run('systemd-tmpfiles', '--create', TMPFILES.name)
+            restore(f'create runtime directory from {TMPFILES}', run, 'systemd-tmpfiles', '--create', TMPFILES.name)
         for name, (running, enabled) in before.items():
-            present = subprocess.run(['systemctl', 'cat', name], stdout=subprocess.DEVNULL,
-                                     stderr=subprocess.DEVNULL).returncode == 0
+            try:
+                present = subprocess.run(['systemctl', 'cat', name], stdout=subprocess.DEVNULL,
+                                         stderr=subprocess.DEVNULL).returncode == 0
+            except OSError as error:
+                print(f'XRAY AUTO LITE rollback: inspect {name}: {error}', file=sys.stderr)
+                continue
             if present:
-                systemctl('enable' if enabled else 'disable', name)
-                systemctl('restart' if running else 'stop', name)
+                action = 'enable' if enabled else 'disable'
+                restore(f'{action} {name}', systemctl, action, name)
+                action = 'restart' if running else 'stop'
+                restore(f'{action} {name}', systemctl, action, name)
         raise
 
 
@@ -398,13 +434,28 @@ def install(source, sha, domains, language, stage):
     save_state(state_file, state)
     runtime = stage / 'config.json'
     save_state(runtime, xray_config(state))
-    run(payload / 'xray', 'run', '-test', '-config', runtime, private=True,
-        env={**os.environ, 'XRAY_LOCATION_ASSET': str(payload)}, label='Xray staged config.json')
+    checked = subprocess.run([payload / 'xray', 'run', '-test', '-config', runtime],
+                             text=True, capture_output=True,
+                             env={**os.environ, 'XRAY_LOCATION_ASSET': str(payload)})
+    if checked.returncode:
+        reason = next((line for line in (checked.stdout + checked.stderr).splitlines()
+                       if line.startswith('Failed to start:')), 'see Xray config validation')
+        for secret in (state['client']['uuid'], *(state.get('reality', {}).get(key)
+                       for key in ('private_key', 'public_key', 'short_id')), state.get('xhttp', {}).get('path')):
+            if secret:
+                reason = reason.replace(secret, '[private]')
+        raise RuntimeError(f'Xray staged config.json (exit {checked.returncode}): {reason}')
 
     apt('update')
     apt('install', '-y', '--no-install-recommends', *INSTALL_PACKAGES)
     remove_legacy()
+    # dpkg may replace the distribution conffile when switching package vendors.
+    nginx_source = NGINX_MAIN.read_text() if NGINX_MAIN.is_file() else None
     install_nginx(stage)
+    if nginx_source is None:
+        nginx_source = NGINX_MAIN.read_text()
+    workers = re.search(r'(?m)^\s*user\s+([^\s;]+)(?:\s+([^\s;]+))?\s*;', nginx_source)
+    nginx_group = (workers[2] or workers[1]) if workers else 'nginx'
     if not firewall():
         print('ВНИМАНИЕ: порт SSH не подтверждён. UFW не включён автоматически.' if language == 'ru' else
               'WARNING: SSH port could not be confirmed. UFW was not enabled automatically.', file=sys.stderr)
@@ -420,22 +471,15 @@ def install(source, sha, domains, language, stage):
         os.chown(directory, 0, 0)
         directory.chmod(0o755)
     ACME.mkdir(mode=0o755, exist_ok=True)
-    legacy_sites = NGINX / 'sites-enabled'
-    available = NGINX / 'sites-available'
-    legacy = set()
-    old_stream = NGINX / 'stream-enabled/stream.conf'
-    if old_stream.is_file() and 'upstream xray {' in old_stream.read_text():
-        legacy.update(legacy_sites / name for name in ('80.conf', '00-maps.conf', 'hysteria-cover.conf',
-                                                       'vision.conf', 'vision-acme.conf'))
-    if (NGINX / 'snippets/includes.conf').exists() and legacy_sites.is_dir():
-        legacy.update(site for site in legacy_sites.iterdir() if site.is_symlink()
-                      and (available / site.name).is_file()
-                      and 'include snippets/includes.conf;' in (available / site.name).read_text())
-    with applying(stage, [NGINX_MAIN, NGINX_ORIGINAL, NGINX_HTTP, NGINX_STREAM, STATE, RUNTIME, LIB,
-                          WEB, UNIT, TMPFILES, HOOK, MANAGER, *sorted(legacy)]):
-        if NGINX_MAIN.is_file() and not NGINX_ORIGINAL.exists():
-            write(NGINX_ORIGINAL, NGINX_MAIN.read_text(), 0o600)
-        apply_nginx(stage, state, False, legacy)
+    legacy = legacy_nginx_paths()
+    # nginx.org already has Stream built in. Retire only the distro's loader.
+    loader = NGINX / 'modules-enabled/50-mod-stream.conf'
+    with applying(stage, [NGINX_MAIN, NGINX_HTTP, NGINX_STREAM, STATE, RUNTIME, LIB,
+                          WEB, UNIT, TMPFILES, HOOK, MANAGER, loader, *sorted(legacy)]):
+        loader.unlink(missing_ok=True)
+        for path in legacy:
+            path.unlink()
+        apply_nginx(stage, state, False, legacy, nginx_source)
         for role in domains:
             certificate(state[role]['domain'])
         if active(SERVICE):
@@ -452,12 +496,10 @@ def install(source, sha, domains, language, stage):
         RUNTIME.chmod(0o750)
         write(RUNTIME / 'config.json', runtime.read_text(), 0o640)
         os.chown(RUNTIME / 'config.json', 0, user.pw_gid)
-        service_files('xhttp' in domains)
+        service_files('xhttp' in domains, nginx_group)
         systemctl('enable', '--now', SERVICE)
         wait_xray(domains)
-        apply_nginx(stage, state, True, legacy)
-        for site in legacy:
-            site.unlink(missing_ok=True)
+        apply_nginx(stage, state, True, legacy, nginx_source)
         STATE.mkdir(mode=0o700, exist_ok=True)
         STATE.chmod(0o700)
         write(STATE / 'state.json', state_file.read_text(), 0o600)
