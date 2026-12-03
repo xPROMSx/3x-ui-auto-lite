@@ -1,33 +1,41 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="300" viewBox="0 0 1200 300" role="img" aria-labelledby="title description" xml:lang="en">
-<title id="title">3X-UI AUTO LITE</title>
-<desc id="description">A lightweight proxy server for your VPS</desc>
+<title id="title">XRAY AUTO LITE</title>
+<desc id="description">Your personal proxy server on a VPS</desc>
 <defs>
-<linearGradient id="bg" x2="1" y2="1"><stop stop-color="#081b3c"/><stop offset=".58" stop-color="#132a65"/><stop offset="1" stop-color="#472077"/></linearGradient>
-<linearGradient id="edge" x2="1" y2="0"><stop stop-color="#23d8ff"/><stop offset=".58" stop-color="#72eecb"/><stop offset="1" stop-color="#ca6df4"/></linearGradient>
-<linearGradient id="blue" x2="1" y2="1"><stop stop-color="#477dff"/><stop offset="1" stop-color="#142d6b"/></linearGradient>
-<linearGradient id="green" x2="1" y2="1"><stop stop-color="#b9ff6c"/><stop offset="1" stop-color="#25d8df"/></linearGradient>
-<radialGradient id="glow"><stop stop-color="#1b6df5" stop-opacity=".85"/><stop offset="1" stop-color="#1b6df5" stop-opacity="0"/></radialGradient>
+<linearGradient id="background" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#101c29"/><stop offset="1" stop-color="#1b3640"/></linearGradient>
+<linearGradient id="accent" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#58e7d6"/><stop offset="1" stop-color="#96f4a8"/></linearGradient>
+<pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse"><path d="M32 0H0V32" fill="none" stroke="#a2c6c6" stroke-opacity=".09"/></pattern>
+<clipPath id="frame"><rect x="3" y="3" width="1194" height="294" rx="28"/></clipPath>
 </defs>
-<rect x="3" y="3" width="1194" height="294" rx="34" fill="url(#bg)" stroke="url(#edge)" stroke-width="2.5"/>
-<circle cx="142" cy="146" r="141" fill="url(#glow)"/>
-<g fill="none" stroke="#52c7fd" opacity=".22" stroke-width="1.5">
-<circle cx="132" cy="143" r="100"/><ellipse cx="132" cy="143" rx="44" ry="100"/><ellipse cx="132" cy="143" rx="100" ry="35"/><path d="M37 110h190M37 178h190M132 44v198"/>
+<g clip-path="url(#frame)">
+<rect width="1200" height="300" fill="url(#background)"/>
+<rect width="1200" height="300" fill="url(#grid)"/>
+<path d="M0 278H270L350 198H1200" fill="none" stroke="#52dece" stroke-opacity=".13" stroke-width="2"/>
+<path d="M0 30H236L282 76" fill="none" stroke="#f8b86b" stroke-opacity=".22" stroke-width="2"/>
+<path d="M1197 0H1046L1197 151Z" fill="#52dece" opacity=".045"/>
+<g transform="translate(36 34)">
+<rect width="224" height="232" rx="22" fill="#101c29" stroke="#395965" stroke-width="2"/>
+<path d="M27 54H60L100 116L60 178H27" fill="none" stroke="#f8b86b" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M197 54H164L124 116L164 178H197" fill="none" stroke="url(#accent)" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="90" y="94" width="44" height="44" rx="9" transform="rotate(45 112 116)" fill="#172b35" stroke="#e5fff7" stroke-width="3"/>
+<circle cx="112" cy="116" r="7" fill="#e5fff7"/>
+<g fill="#f8b86b"><circle cx="27" cy="54" r="5"/><circle cx="27" cy="178" r="5"/></g>
+<g fill="#82edba"><circle cx="197" cy="54" r="5"/><circle cx="197" cy="178" r="5"/></g>
+<path d="M82 208H142" stroke="#395965" stroke-width="2"/><circle cx="100" cy="208" r="3" fill="#82edba"/><circle cx="112" cy="208" r="3" fill="#82edba"/><circle cx="124" cy="208" r="3" fill="#f8b86b"/>
 </g>
-<path d="M30 183C-4 139 121 62 237 70S252 196 101 235" fill="none" stroke="url(#edge)" stroke-width="7" stroke-linecap="round"/>
-<g fill="#b7faff" stroke="#46baff" stroke-width="4"><circle cx="48" cy="142" r="7"/><circle cx="133" cy="69" r="7"/><circle cx="234" cy="78" r="7"/><circle cx="102" cy="235" r="7"/></g>
-<g stroke="#86d8ff" stroke-width="2">
-<rect x="67" y="100" width="137" height="40" rx="12" fill="url(#blue)"/>
-<rect x="67" y="145" width="137" height="40" rx="12" fill="url(#blue)"/>
-<rect x="67" y="190" width="137" height="40" rx="12" fill="url(#blue)"/>
-</g>
-<g fill="#b9ff6c"><circle cx="83" cy="120" r="4.5"/><circle cx="97" cy="120" r="4.5"/><circle cx="83" cy="165" r="4.5"/><circle cx="97" cy="165" r="4.5"/><circle cx="83" cy="210" r="4.5"/><circle cx="97" cy="210" r="4.5"/></g>
-<g fill="#53d9ff"><rect x="111" y="116" width="63" height="8" rx="4"/><rect x="111" y="161" width="63" height="8" rx="4"/><rect x="111" y="206" width="63" height="8" rx="4"/></g>
-<path d="M195 119l43-16 43 16v31c0 38-25 61-43 71-18-10-43-33-43-71z" fill="#103f76" stroke="url(#green)" stroke-width="5"/>
-<path d="M225 155v-8a13 13 0 0 1 26 0v8" stroke="#cbfff4" stroke-width="6" fill="none" stroke-linecap="round"/><rect x="219" y="155" width="38" height="31" rx="7" fill="url(#green)"/><circle cx="238" cy="167" r="4" fill="#103f76"/><path d="M238 170v7" stroke="#103f76" stroke-width="4" stroke-linecap="round"/>
 <g font-family="Arial, Helvetica, sans-serif">
-<text x="309" y="112" font-size="65" font-weight="800" fill="#f3f8ff" letter-spacing="-1">3X-UI AUTO <tspan fill="url(#green)">LITE</tspan></text>
-<rect x="313" y="133" width="810" height="3" rx="1.5" fill="url(#edge)" opacity=".8"/>
-<text x="313" y="181" font-size="36" font-weight="600" fill="#e1edff">A lightweight proxy server for your VPS</text>
-<g fill="#a6c8ef" font-size="17" font-weight="700" letter-spacing="1.1"><text x="314" y="240">REALITY</text><circle cx="417" cy="234" r="3" fill="#72eecb"/><text x="433" y="240">XHTTP</text><circle cx="523" cy="234" r="3" fill="#72eecb"/><text x="539" y="240">SECURITY</text><circle cx="659" cy="234" r="3" fill="#72eecb"/><text x="675" y="240">BACKUP / RESTORE</text></g>
+<text x="298" y="61" fill="#a2bec6" font-size="17" font-weight="700" letter-spacing="3">xPROMSx  /  XRAY-CORE</text>
+<text x="294" y="137" fill="#f4fbfc" font-size="70" font-weight="800" letter-spacing="-2">XRAY AUTO <tspan fill="url(#accent)">LITE</tspan></text>
+<path d="M298 155H1139" stroke="#40606b" stroke-width="2"/>
+<text x="298" y="198" fill="#e3f0f0" font-size="34" font-weight="600">Your personal proxy server on a VPS</text>
+<g font-size="17" font-weight="700" letter-spacing="1">
+<rect x="298" y="222" width="118" height="38" rx="8" fill="#233d43" stroke="#4d7776"/><text x="357" y="247" text-anchor="middle" fill="#a4f6d5">REALITY</text>
+<rect x="428" y="222" width="106" height="38" rx="8" fill="#233d43" stroke="#4d7776"/><text x="481" y="247" text-anchor="middle" fill="#a4f6d5">XHTTP</text>
+<rect x="546" y="222" width="100" height="38" rx="8" fill="#343a36" stroke="#856d4d"/><text x="596" y="247" text-anchor="middle" fill="#f8c58a">WARP</text>
+<rect x="658" y="222" width="116" height="38" rx="8" fill="#233d43" stroke="#4d7776"/><text x="716" y="247" text-anchor="middle" fill="#d8eced">NGINX</text>
+<text x="1139" y="247" text-anchor="end" fill="#9bb9c0" font-size="15" letter-spacing="1.6">NO WEB PANEL</text>
 </g>
+</g>
+</g>
+<rect x="3" y="3" width="1194" height="294" rx="28" fill="none" stroke="#5d9592" stroke-width="2"/>
 </svg>

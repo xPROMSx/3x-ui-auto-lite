@@ -1,4 +1,4 @@
-# Contributing to 3X-UI AUTO LITE
+# Contributing to XRAY AUTO LITE
 
 **Development status:** the initial AUTO NGINX snapshot is not a supported LITE installation. The existing CI and release instructions below are inherited reference procedures pending adaptation. Workflows are currently inactive in `.github/workflows.inherited/`; do not infer passing checks or configured branch protection from this document. Do not run or publish inherited release/deployment workflows.
 
@@ -311,8 +311,8 @@ The workflow becomes dispatchable from `main` after merge. Do not run it, create
 Publish the prepared Draft Release only with the owner's authorization, as a stable Latest (not prerelease). The asset name is always **`x-ui-latest.sh`**. Verify all of the following before declaring the release available:
 
 - GitHub's Latest API returns the intended stable tag and lists the installer asset with `download_count`.
-- `https://github.com/xPROMSx/3x-ui-auto-lite/releases/latest/download/x-ui-latest.sh` downloads the exact built bytes/SHA-256 and source ref.
-- `https://github.com/xPROMSx/3x-ui-auto-lite/releases/download/<tag>/x-ui-latest.sh` serves the specific published LITE version; do not modify published assets.
+- `https://github.com/xPROMSx/Xray-Auto-Lite/releases/latest/download/x-ui-latest.sh` downloads the exact built bytes/SHA-256 and source ref.
+- `https://github.com/xPROMSx/Xray-Auto-Lite/releases/download/<tag>/x-ui-latest.sh` serves the specific published LITE version; do not modify published assets.
 - The single Raw GitHub fallback from `main` is available. It is development source and is not promised to match the published release.
 
 The owner has approved Russian and English README adaptation. Until the first stable LITE release is authorized, both READMEs must state that installation is unavailable and omit installer commands. After release approval and separate README approval, document the permanent LITE GitHub Releases Latest command and one Raw GitHub development fallback. Do not add CDN, additional install methods, a download badge, telemetry or artificial downloads.
