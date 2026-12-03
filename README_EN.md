@@ -2,33 +2,33 @@
 
 [🇷🇺 Русский](README.md) · 🇬🇧 **English**
 
-<h1><img src="docs-site/assets/readme/lite-header-en.svg" alt="3X-UI AUTO LITE. A lightweight proxy server for your VPS" width="900"></h1>
+<h1><img src="docs-site/assets/readme/lite-header-en.svg" alt="XRAY AUTO LITE. Your personal proxy server on a VPS" width="900"></h1>
 
 **REALITY · XHTTP · WARP · SECURITY · UPDATE · BACKUP / RESTORE**
 
 [![Support](https://img.shields.io/badge/Support-Donate-EA4AAA?style=for-the-badge)](#support-development)
 
-[📣 Telegram](https://t.me/promsdev) · [📦 Releases](https://github.com/xPROMSx/3x-ui-auto-lite/releases) · [🐛 Issues](https://github.com/xPROMSx/3x-ui-auto-lite/issues)
+[📣 Telegram](https://t.me/promsdev) · [📦 Releases](https://github.com/xPROMSx/Xray-Auto-Lite/releases) · [🐛 Issues](https://github.com/xPROMSx/Xray-Auto-Lite/issues)
 
 </div>
 
 > [!WARNING]
 > **This project is under development. Installation is not available yet.** Do not run the installer from this repository on a VPS. Installation commands and LITE documentation will be published with the first stable release.
 
-**3X-UI AUTO LITE** is a free installer for [3x-ui](https://github.com/MHSanaei/3x-ui) and Xray, designed to make running a personal proxy straightforward. The core setup will use one VPS and one hostname, with two connection types, HTTPS, automatic certificate renewal, and a single maintenance menu.
+**XRAY AUTO LITE** is a free [Xray-core](https://github.com/XTLS/Xray-core) installer for running your own proxy on a VPS. No web panel or database. Choose one or two hostnames, set up the connections you need, and manage the server over SSH.
 
 <a id="why-this-project"></a>
 
 ## ✨ Why this project?
 
-LITE focuses on a manageable personal proxy rather than a large collection of additional services. The first release is planned to include:
+LITE is designed for a personal proxy that is easy to maintain without unnecessary components. The first release is planned to include:
 
-- **One hostname, two connection types.** VLESS RAW REALITY Vision and VLESS XHTTP for everyday use.
-- **Simple management.** The 3x-ui panel, client creation, subscription links, health checks and server details in one manager.
-- **VPS security.** SSH brute-force protection, firewall configuration, encrypted system DNS and automatic security updates.
-- **A complete cover website.** A multi-page site with navigation, articles and illustrations instead of a default placeholder.
-- **Backup and updates.** Backup / Restore and in-place Update, with data preservation and recovery checks.
-- **Optional Cloudflare WARP.** Route selected traffic through WARP when needed.
+- **Three installation profiles.** One hostname with VLESS RAW REALITY Vision or VLESS XHTTP TLS; two hostnames with both connections.
+- **Simple management.** An English and Russian terminal menu for creating, disabling, enabling and removing clients.
+- **Connection links and subscriptions.** VLESS links, RAW, JSON and Clash / Mihomo subscriptions with QR codes for compatible apps.
+- **Modern Nginx Stable.** Native HTTP/2 reverse proxying, complete cover websites and automatic Let's Encrypt certificate renewal.
+- **Cloudflare WARP MASQUE.** Optional routing of Russian resources through WARP using Xray itself.
+- **Security and maintenance.** Private service ports, preserved SSH access, optional enhanced security with automatic OS and Nginx updates, Update and Backup / Restore.
 - **Telegram Web Proxy Manager compatibility.** Run a separate Telegram proxy on the same VPS, sharing Nginx but using its own hostname.
 
 The project is completely free, with no paid feature restrictions or mandatory subscriptions.
@@ -42,7 +42,7 @@ The project is completely free, with no paid feature restrictions or mandatory s
 
 ## 🚀 Getting started
 
-The first stable release is planned for a clean installation on a supported Ubuntu VPS with root SSH access and a hostname pointing to the server. Supported systems and exact requirements will be published after testing.
+The first stable release is planned for a clean VPS with root SSH access and one or two hostnames pointing to it. Target systems are Ubuntu 24.04 LTS, Ubuntu 26.04 LTS and Debian 13 (amd64). Final requirements and installation commands will be published after acceptance testing.
 
 LITE is not an upgrade or recovery path for 3X-UI AUTO NGINX installations. It is an independent project with its own installation and backup format.
 
@@ -50,24 +50,27 @@ LITE is not an upgrade or recovery path for 3X-UI AUTO NGINX installations. It i
 
 ## 🚀 Connection profiles
 
-| Connection | Purpose |
-| --- | --- |
-| **VLESS RAW REALITY Vision** | Primary connection using REALITY and XTLS Vision |
-| **VLESS XHTTP** | Alternative transport on the same hostname |
+| Profile | Hostnames | Connections |
+| --- | --- | --- |
+| REALITY | 1 | VLESS RAW REALITY Vision |
+| XHTTP | 1 | VLESS XHTTP TLS (HTTP/2, stream-one) |
+| REALITY + XHTTP | 2 | Both connections |
 
-Native RAW and JSON subscriptions, along with Clash / Mihomo subscriptions, are planned. Choose a compatible client and switch between the two connection types.
+The manager will display connection links and QR codes after setup. In the two-hostname profile, each client's subscription will include both connections. RAW, JSON and Clash / Mihomo formats are intended for compatible client apps.
 
 <a id="security"></a>
 
 ## 🔐 Security
 
-Security is a required part of the LITE installation. The panel and subscriptions will use HTTPS, with internal service ports kept private. Firewall configuration must preserve existing SSH access.
+Baseline security is required: Xray will run as a dedicated unprivileged user, subscriptions will use HTTPS, and internal service ports will remain private. Firewall configuration must preserve existing SSH access.
+
+Enhanced security will be offered during installation, including SSH brute-force protection (Fail2ban) and automatic OS security and Nginx Stable updates.
 
 <a id="cover-sites"></a>
 
 ## 🌐 Cover website
 
-The installer will publish a complete website on the main hostname and automatically issue and renew the Let's Encrypt certificate. Nginx will serve the website without Docker or additional web servers.
+The installer will publish a complete website on each selected hostname and automatically issue and renew Let's Encrypt certificates. Official Nginx Stable will serve the website without Docker or additional web servers.
 
 <a id="installation-vs-update"></a>
 <a id="backup-restore"></a>
@@ -82,7 +85,7 @@ The manager will create backups, restore LITE installations and update compatibl
 
 [Telegram Web Proxy Manager](https://github.com/xPROMSx/telegram-web-proxy-manager) is an independent companion project for a personal Telegram WEB proxy, with HTTPS, a cover website and safe updates. LITE is being developed to coexist with it on a single VPS. TWPM remains optional and is managed separately.
 
-## 📚 3x-ui guides
+## 📚 VPS and 3x-ui guides
 
 - [SSH key setup (Russian)](https://xpromsx.github.io/3x-ui-auto-nginx/guides/ssh-keys/)
 - [Adding an outbound connection (Russian)](https://xpromsx.github.io/3x-ui-auto-nginx/guides/import-reality/)
@@ -92,11 +95,11 @@ These are general VPS and 3x-ui guides, with examples from a different project. 
 
 ## 🤝 Credits
 
-3X-UI AUTO LITE is developed by [xPROMSx](https://github.com/xPROMSx) as an independent project. The panel is provided by [MHSanaei/3x-ui](https://github.com/MHSanaei/3x-ui). Third-party authors retain their rights and existing licenses.
+XRAY AUTO LITE is developed by [xPROMSx](https://github.com/xPROMSx) as an independent project. It uses [XTLS/Xray-core](https://github.com/XTLS/Xray-core) directly and builds on experience from 3X-UI AUTO NGINX. Third-party authors retain their rights and existing licenses.
 
 Original xPROMSx developments and modifications are offered under [GNU GPL-3.0-only](LICENSE). Copyright (C) 2026 xPROMSx contributors. License scope, code provenance and third-party notices are documented in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
-**© xPROMSx · [github.com/xPROMSx/3x-ui-auto-lite](https://github.com/xPROMSx/3x-ui-auto-lite)**
+**© xPROMSx · [github.com/xPROMSx/Xray-Auto-Lite](https://github.com/xPROMSx/Xray-Auto-Lite)**
 
 When redistributing our code, retain authorship and visible attribution, and identify modified versions as such. Full terms: [docs/NOTICE.md](docs/NOTICE.md).
 
@@ -110,7 +113,7 @@ If you see two-letter country codes (`FI`, `DE`, `US`) instead of flags when ope
 
 ## ❤️ Support Development
 
-If you find this project useful, you can voluntarily support its continued development. The project and all its features remain free and open source, regardless of donations.
+If you find this project useful, you can voluntarily support its continued development. The project and its features remain free regardless of donations.
 
 - **🌍 International:** [Support via Tribute (bank card)](https://web.tribute.tg/d/S0p)
 - **🇷🇺 Russia:** [Support via SBP / Mir (bank app)](https://pay.cloudtips.ru/p/9f240c8b)
@@ -118,10 +121,10 @@ If you find this project useful, you can voluntarily support its continued devel
 
 <div align="center">
 
-**One hostname. Two connections. Your own proxy server.**
+**Your VPS. Your connections. Your own proxy server.**
 
-⭐ If you like the project, consider giving it a [Star on GitHub](https://github.com/xPROMSx/3x-ui-auto-lite). It helps others discover the project.
+⭐ If you like the project, consider giving it a [Star on GitHub](https://github.com/xPROMSx/Xray-Auto-Lite). It helps others discover the project.
 
-[Releases](https://github.com/xPROMSx/3x-ui-auto-lite/releases) · [Issues](https://github.com/xPROMSx/3x-ui-auto-lite/issues) · [Telegram](https://t.me/promsdev)
+[Releases](https://github.com/xPROMSx/Xray-Auto-Lite/releases) · [Issues](https://github.com/xPROMSx/Xray-Auto-Lite/issues) · [Telegram](https://t.me/promsdev)
 
 </div>

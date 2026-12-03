@@ -1,8 +1,8 @@
 # NOTICE: authorship and additional terms
 
-3X-UI AUTO LITE
+XRAY AUTO LITE
 Copyright (C) 2026 xPROMSx contributors
-https://github.com/xPROMSx/3x-ui-auto-lite
+https://github.com/xPROMSx/Xray-Auto-Lite
 
 ## License
 
@@ -14,7 +14,7 @@ The additional terms are added under section 7 of GNU GPL version 3. They apply 
 
 1. Attribution (GPL-3.0 section 7(b)). If you convey Our Material or a work based on it, you must keep its copyright and authorship notices. You must also keep this credit visible to the users of your work:
 
-   © xPROMSx · github.com/xPROMSx/3x-ui-auto-lite
+   © xPROMSx · github.com/xPROMSx/Xray-Auto-Lite
 
    Put it in the main README (or the front page of your documentation) and, if your work has an interactive installer or menu, on its start screen and main menu when both are present. You may add your own credit next to it and change the surrounding design. You may not remove or hide our credit or present a modified installer as an official LITE release.
 
@@ -26,4 +26,4 @@ The additional terms are added under section 7 of GNU GPL version 3. They apply 
 
 ## Scope in time
 
-These terms apply to versions published with the applicable notices. The article source attribution requirement in item 3 applies to articles and material published with a notice identifying the original URL and the applicable terms. Rights granted for earlier versions under their then-applicable terms are not withdrawn or changed retroactively. Material imported from AUTO NGINX remains subject to its applicable original notices and license terms. The original source credit and provenance must be retained where those terms require them; the LITE credit applies to LITE material published with this notice.
+These terms apply to versions published with the applicable notices. The article source attribution requirement in item 3 applies to articles and material published with a notice identifying the original URL and the applicable terms. Rights granted for earlier versions under their then-applicable terms are not withdrawn or changed retroactively. Material imported from AUTO NGINX remains subject to its applicable original notices and license terms. The original source credit and provenance must be retained where those terms require them; the LITE credit applies to LITE material published with this notice. The repository was previously named 3X-UI AUTO LITE (github.com/xPROMSx/3x-ui-auto-lite); earlier attribution notices and license grants remain valid.

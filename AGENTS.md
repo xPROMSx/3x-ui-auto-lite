@@ -9,7 +9,7 @@ Do not edit AGENTS.md or CLAUDE.md unless the owner's task says so.
 - A Backup archive is created and restored by the same administrator: it is a TRUSTED input.
   Detect corruption, wrong OS or wrong architecture. Do not defend against a hostile archive author.
 - The goal is: it works, and it is easy to maintain. Fewer lines beat more checks.
-- 3X-UI AUTO LITE is an independent project. The target is a clean personal proxy installation: one hostname for the LITE stack, RAW REALITY Vision and XHTTP, optional WARP, mandatory Security, native subscriptions, Update and Backup/Restore. Keep real cover sites and operational health checks. Do not manage unrelated software or restrict native panel capabilities.
+- XRAY AUTO LITE is an independent project for a clean personal Xray-core proxy installation without a web panel or database. The approved target architecture and scope are in docs/ARCHITECTURE.md. Do not manage unrelated software.
 - The imported AUTO NGINX snapshot is development material, not a supported LITE installation. Do not install it or publish a LITE release until its isolation and acceptance are complete.
 - No migration, adoption, Update or Restore of AUTO NGINX installations or archives. Give LITE its own ownership identity and refuse conflicting installations before destructive changes; preserve other applications and SSH. Keep TWPM compatibility through shared nginx routing without taking ownership of TWPM resources.
 
@@ -41,7 +41,7 @@ Do not edit AGENTS.md or CLAUDE.md unless the owner's task says so.
 - Secrets (panel credentials, client UUIDs, keys, tokens, subscription URLs, Backup contents)
   never go to logs, argv, commits, PR text or screenshots. The repository is public.
 - Private files stay private (0600 / 0700, root-owned).
-- Backup archive integrity, SQLite quick_check, nginx -t before replacing config,
+- Backup archive integrity, SQLite quick_check while the inherited SQLite code exists, nginx -t before replacing config,
   restoring previous service states on failure, minimal tar path hygiene (no "..", no absolute paths).
 - Installation is destructive: never run it on the development machine.
 - Never touch a production VPS.
@@ -52,7 +52,7 @@ Do not edit AGENTS.md or CLAUDE.md unless the owner's task says so.
   Do not widen scope. If the task seems to need more, say so in the report instead of doing it.
 - Feature branch, focused PR, created as Draft. Local git identity (not global):
   user.name=xPROMSx, user.email=102687702+xPROMSx@users.noreply.github.com.
-  Verify author and committer of every new commit. Outside Codex, the owner also permits Proms with the same exact noreply email when the connector cannot set xPROMSx.
+  Verify author and committer of every new commit. Use the exact name xPROMSx in both fields.
 - Commit messages and PR text contain no Co-Authored-By, Claude-Session or "Generated with" lines
   (the repository is public). If the platform adds them by default, remove them; this rule
   overrides the default. Re-read the PR description after creating it.
@@ -75,7 +75,7 @@ Do not edit AGENTS.md or CLAUDE.md unless the owner's task says so.
 
 - Project-owned assets follow one selected ref (PROJECT_REF: main, a 40-hex SHA, or vX.Y.Z tag).
   No per-file fallback to main.
-- Panel and Xray versions: read verified_panel_release() in x-ui-latest.sh. Do not copy them elsewhere.
+- Component versions must have one source of truth. The inherited panel-version contract is reference material only; adapt version selection together with the Xray-only implementation.
 - Keep attribution and licenses (lineage GFW4Fun/x-ui-pro -> mozaroc/x-ui-pro -> mozaroc/3x-ui-pro, MHSanaei/3x-ui, LibreSpeed LGPL, GPL-3.0-only notices, additional terms in docs/NOTICE.md). Keep the credit line from docs/NOTICE.md in the installer start screen and main menu.
 - The documentation website is shared with AUTO NGINX and maintained outside this repository. Do not copy website source, a site builder, Pages/preview/deployment workflows or LITE-specific website infrastructure into LITE. Keep technical documentation, README graphics and support pages here. For any shared-site contributions preserve original publication URLs and applicable authorship notices; see docs/NOTICE.md.
 - For procedural website guides, explain the goal and expected result, then prerequisites, steps in execution order and a concrete success check. Give direct links to alternative scenarios near the beginning. Each independent scenario must be usable from preparation to verification without switching to another scenario; shared prerequisites and a clearly linked common verification are fine when genuinely identical. Put warnings and required commands before the actions they concern. State the machine and account for commands and the exact UI labels. Separate optional maintenance and rollback from the normal success path. Re-read the final guide as a novice before reporting completion. Preserve existing public anchors and attribution.
