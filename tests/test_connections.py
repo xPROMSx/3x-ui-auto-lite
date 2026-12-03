@@ -1,6 +1,8 @@
 """Client links derived from the private installation state."""
 import importlib.util
 from pathlib import Path
+import subprocess
+import sys
 import unittest
 from urllib.parse import parse_qs, urlsplit
 
@@ -72,3 +74,30 @@ class Connections(unittest.TestCase):
         payload = (b'vless://test-uuid@example.test/?path=%2Fsecret\n'
                    b'XRAY AUTO LITE: Xray staged config.json (exit 23): secret content\n')
         self.assertEqual(failure(payload), 'Xray staged configuration (component exit 23)')
+
+
+    def test_fresh_manager_waits_for_menu_before_sending_next_action(self):
+        session = fixture('acceptance')
+        child = r"""
+import select
+import sys
+print('  MAIN MENU', flush=True)
+assert sys.stdin.readline() == 'install\n'
+assert not select.select([sys.stdin], [], [], 0.1)[0], 'followup arrived during installation'
+print('  MAIN MENU', flush=True)
+assert sys.stdin.readline() == '2\n'
+assert sys.stdin.readline() == '0\n'
+print('followup received')
+"""
+        result = session.manager_session([sys.executable, '-c', child], b'install\n', timeout=5)
+        self.assertEqual(result.returncode, 0)
+        self.assertIn(b'followup received', result.stdout)
+
+    def test_fresh_timeout_keeps_partial_output_and_reports_only_last_safe_stage(self):
+        session = fixture('acceptance')
+        child = ("import sys, time; sys.stdin.readline(); "
+                 "print('LITE phase: APT install\\nvless://fixture-secret@localhost', flush=True); time.sleep(10)")
+        with self.assertRaises(subprocess.TimeoutExpired) as failure:
+            session.manager_session([sys.executable, '-c', child], b'install\n', timeout=0.8)
+        self.assertIn(b'fixture-secret', failure.exception.stdout)
+        self.assertEqual(session.timeout_stage(failure.exception.stdout), 'APT install')

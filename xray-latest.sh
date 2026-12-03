@@ -184,13 +184,18 @@ install_stack() (
         IFS= read -r name || return 1
         domains+=("--$role=$name")
     done
+    # The manager keeps its terminal input. The install subshell has no more prompts.
+    exec </dev/null
+    printf '\nLITE phase: operation lock\n'
     acquire_stack_lock || return
     if ! command -v curl >/dev/null || ! command -v python3 >/dev/null ||
         [[ ! -s /etc/ssl/certs/ca-certificates.crt ]]; then
+        printf 'LITE phase: bootstrap APT\n'
         apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update &&
             DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y --no-install-recommends \
                 ca-certificates curl python3 || return 1
     fi
+    printf 'LITE phase: project source\n'
     pin_project_source || return
     stage=$(mktemp -d) || return
     trap 'rm -rf -- "$stage"' EXIT

@@ -3,6 +3,7 @@
 # Copyright (C) 2026 xPROMSx contributors
 # SPDX-License-Identifier: GPL-3.0-only
 set -Eeuo pipefail
+started=$SECONDS
 
 [[ -r /dev/kvm && -w /dev/kvm ]] || { echo 'KVM device unavailable or inaccessible'; exit 1; }
 distro=$1 profile=$2
@@ -19,7 +20,7 @@ cleanup() {
     sudo rm -rf -- "$work"
 }
 trap cleanup EXIT
-trap 'rc=$?; echo "Fresh fixture preparation failed at run.sh:$LINENO (exit $rc)" >&2' ERR
+trap 'rc=$?; echo "Fresh failed at run.sh:$LINENO after $((SECONDS - started))s (exit $rc)" >&2' ERR
 
 rootfs=${LITE_ROOTFS_CACHE:-"$work/rootfs.tar"}
 if [[ ! -s $rootfs ]]; then
@@ -97,4 +98,5 @@ truncate -s 8G "$work/disk.raw"
 mkfs.ext4 -q -F -d "$root" "$work/disk.raw"
 chmod 0666 "$work/disk.raw"
 ROOT
+printf 'Preparation duration: %ss\n' "$((SECONDS - started))"
 python3 tests/fresh/acceptance.py "$work" "$sha" "$profile"

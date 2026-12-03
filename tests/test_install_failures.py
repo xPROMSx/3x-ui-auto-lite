@@ -208,3 +208,10 @@ class InstallFailures(unittest.TestCase):
                         raise RuntimeError('TLS original error')
             self.assertFalse(unit.exists())
             self.assertIn('disable xray-auto-lite.service: cannot remove enablement', stderr.getvalue())
+
+    def test_install_runner_gives_child_eof_instead_of_menu_input(self):
+        probe = ('import sys; sys.path.insert(0, sys.argv[1]); import install; '
+                 'install.run(sys.executable, "-c", "import sys; sys.exit(17 if sys.stdin.read() else 0)")')
+        result = install.subprocess.run([sys.executable, '-c', probe, str(Path(install.__file__).parent)],
+                                        input='2\n0\n', text=True, capture_output=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)

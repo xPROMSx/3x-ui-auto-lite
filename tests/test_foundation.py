@@ -87,3 +87,18 @@ class Foundation(unittest.TestCase):
         result = subprocess.run(['bash', str(SCRIPT), '-install', 'y'], capture_output=True, text=True, timeout=5)
         self.assertEqual(result.returncode, 2)
         self.assertIn('Run the manager interactively', result.stderr)
+
+    def test_install_children_cannot_consume_next_menu_choice(self):
+        result = self.shell(r"""
+            check_platform() { :; }
+            acquire_stack_lock() { :; }
+            pin_project_source() { :; }
+            curl() { bash -c 'IFS= read -r answer && printf "Child consumed menu input\n"; exit 0'; }
+            tar() { :; }
+            python3() { :; }
+            show_connections() { printf 'Saved connections selected\n'; }
+            select_language && manager_menu
+        """, ref=SHA, input='1\n1\n2\nxhttp.example.test\n2\n0\n')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('Child consumed menu input', result.stdout)
+        self.assertIn('Saved connections selected', result.stdout)

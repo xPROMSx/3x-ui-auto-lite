@@ -2,23 +2,75 @@
 # Based on the boot/SSH boundary in 3x-ui Auto Nginx tests/fresh/acceptance.py.
 # Copyright (C) 2026 xPROMSx contributors
 # SPDX-License-Identifier: GPL-3.0-only
+from contextlib import contextmanager
+import os
 from pathlib import Path
 import re
+from selectors import DefaultSelector, EVENT_READ
 import shlex
 import subprocess
 import sys
 import time
 
 WORK = None
+MAIN_MENU = re.compile(rb'(?m)^  MAIN MENU\r?$')
 
 
-def ssh(command, *, timeout=25, input=None, tty=False):
-    return subprocess.run(['ssh', *(['-tt'] if tty else []),
-                           '-i', str(WORK / 'ssh'), '-o', 'BatchMode=yes',
-                           '-o', 'StrictHostKeyChecking=accept-new',
-                           '-o', f'UserKnownHostsFile={WORK / "known_hosts"}',
-                           '-o', 'ConnectTimeout=3', '-p', '22220', 'root@127.0.0.1',
-                           command], input=input, capture_output=True, timeout=timeout)
+def ssh_args(command, tty=False):
+    return ['ssh', *(['-tt'] if tty else []),
+            '-i', str(WORK / 'ssh'), '-o', 'BatchMode=yes',
+            '-o', 'StrictHostKeyChecking=accept-new',
+            '-o', f'UserKnownHostsFile={WORK / "known_hosts"}',
+            '-o', 'ConnectTimeout=3', '-p', '22220', 'root@127.0.0.1', command]
+
+
+def ssh(command, *, timeout=25, input=None):
+    return subprocess.run(ssh_args(command), input=input, capture_output=True, timeout=timeout)
+
+
+@contextmanager
+def duration(phase):
+    started = time.monotonic()
+    try:
+        yield
+    finally:
+        print(f'{phase} duration: {time.monotonic() - started:.1f}s', flush=True)
+
+
+def manager_session(args, initial, timeout):
+    output = bytearray()
+    sent_followup = False
+    deadline = time.monotonic() + timeout
+    with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT) as proc, DefaultSelector() as reader:
+        reader.register(proc.stdout, EVENT_READ)
+        try:
+            proc.stdin.write(initial)
+            proc.stdin.flush()
+            while reader.select(max(0, deadline - time.monotonic())):
+                if time.monotonic() >= deadline:
+                    break
+                chunk = os.read(proc.stdout.fileno(), 65536)
+                if not chunk:
+                    proc.wait(timeout=max(0, deadline - time.monotonic()))
+                    return subprocess.CompletedProcess(args, proc.returncode, bytes(output))
+                output.extend(chunk)
+                if not sent_followup and len(MAIN_MENU.findall(output)) >= 2:
+                    # Only give the next action to the menu after it has returned.
+                    sent_followup = True
+                    proc.stdin.write(b'2\n0\n')
+                    proc.stdin.flush()
+        except subprocess.TimeoutExpired:
+            pass
+        except BrokenPipeError:
+            proc.wait(timeout=max(0, deadline - time.monotonic()))
+            output.extend(proc.stdout.read())
+            return subprocess.CompletedProcess(args, proc.returncode, bytes(output))
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        raise subprocess.TimeoutExpired(args, timeout, output=bytes(output))
 
 
 def boot():
@@ -47,7 +99,11 @@ def wait_ssh(vm):
 
 
 def require(command, phase, **kwargs):
-    result = ssh(command, **kwargs)
+    try:
+        result = ssh(command, **kwargs)
+    except subprocess.TimeoutExpired as error:
+        (WORK / 'probe.private.log').write_bytes((error.stdout or b'') + (error.stderr or b''))
+        raise RuntimeError(f'{phase} timed out after {error.timeout}s') from None
     if result.returncode:
         # Keep raw output private. Report only fixed probe names / source lines.
         (WORK / 'probe.private.log').write_bytes(result.stdout + result.stderr)
@@ -82,12 +138,24 @@ def installer_failure(output):
     return 'manager did not emit matching installed links'
 
 
+def timeout_stage(output):
+    phases = re.findall(
+        rb'(?m)^LITE phase: (operation lock|bootstrap APT|project source|Xray archive|APT update|APT install|UFW|'
+        rb'Nginx HTTP-01|Nginx TLS|Certbot HTTP-01|Xray systemd)\r?$', output)
+    if len(MAIN_MENU.findall(output)) >= 2:
+        return 'manager after installation (waiting for connection display or exit)'
+    if phases:
+        return phases[-1].decode('ascii')
+    return 'manager before noninteractive installation'
+
+
 def main():
     global WORK
     WORK, sha, profile = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
     vm = boot()
     try:
-        wait_ssh(vm)
+        with duration('VM boot'):
+            wait_ssh(vm)
         require('update-ca-certificates', 'guest ACME trust setup')
         require('python3 /root/lite/probe.py seed', 'foreign fixtures')
         choice, names = {
@@ -95,11 +163,17 @@ def main():
             'both': ('3', ['reality.lite.example', 'xhttp.lite.example']),
             'xhttp': ('2', ['xhttp.lite.example']),
         }[profile]
-        # Capture interactive output privately and confirm that the manager emitted links.
-        result = ssh('XRAY_AUTO_REF=' + shlex.quote(sha) +
-                         ' bash /root/lite/xray-latest.sh',
-                         timeout=720, tty=True, input=('\n'.join(['1', '1', choice, *names, '2', '0']) + '\n').encode())
-        output = result.stdout + result.stderr
+        initial = ('\n'.join(['1', '1', choice, *names]) + '\n').encode()
+        command = 'NO_COLOR=1 XRAY_AUTO_REF=' + shlex.quote(sha) + ' bash /root/lite/xray-latest.sh'
+        with duration('Installation and manager'):
+            try:
+                result = manager_session(ssh_args(command, tty=True), initial, timeout=720)
+            except subprocess.TimeoutExpired as error:
+                output = error.stdout or b''
+                (WORK / 'installer.private.log').write_bytes(output)
+                raise RuntimeError(f'interactive installer timed out after {error.timeout}s; '
+                                   f'last stage: {timeout_stage(output)}') from None
+        output = result.stdout
         links = re.findall(rb'vless://[^\s]+', output)
         if result.returncode or len(links) != 2 * len(names) or links[:len(names)] != links[len(names):]:
             (WORK / 'installer.private.log').write_bytes(output)
@@ -109,13 +183,16 @@ def main():
             raise RuntimeError(f'interactive installer: {installer_failure(output)} (SSH exit {result.returncode})'
                                + (f'; Xray {suffix}' if suffix else ''))
         print('interactive installer: PASS', flush=True)
-        require(f'python3 /root/lite/probe.py verify {profile} {sha}', 'TLS, firewall, transports and renewal', timeout=360,
-                input=b'\n'.join(links[:len(names)]) + b'\n')
-        ssh('systemctl poweroff')
-        vm.wait(timeout=45)
-        vm = boot()
-        wait_ssh(vm)
-        require(f'python3 /root/lite/probe.py reboot {profile} {sha}', 'reboot and saved service state', timeout=180)
+        with duration('Checks'):
+            require(f'python3 /root/lite/probe.py verify {profile} {sha}', 'TLS, firewall, transports and renewal',
+                    timeout=360, input=b'\n'.join(links[:len(names)]) + b'\n')
+        with duration('Reboot'):
+            ssh('systemctl poweroff')
+            vm.wait(timeout=45)
+            vm = boot()
+            wait_ssh(vm)
+        with duration('Post-reboot checks'):
+            require(f'python3 /root/lite/probe.py reboot {profile} {sha}', 'reboot and saved service state', timeout=180)
     finally:
         if vm.poll() is None:
             vm.terminate()

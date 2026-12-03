@@ -45,7 +45,7 @@ WORKER = 'xray-auto-lite'
 
 
 def run(*args, capture=False, private=False, env=None, label=None):
-    process = subprocess.run(args, text=True, env=env, check=False,
+    process = subprocess.run(args, text=True, env=env, check=False, stdin=subprocess.DEVNULL,
                              stdout=subprocess.PIPE if capture else subprocess.DEVNULL if private else None,
                              stderr=subprocess.DEVNULL if private else None)
     if process.returncode:
@@ -71,6 +71,7 @@ def extract_xray(archive, destination):
 
 
 def apt(*args):
+    print(f'LITE phase: APT {args[0]}', flush=True)
     run('apt-get', '-o', 'DPkg::Lock::Timeout=300', '-o', 'Acquire::Retries=3',
         '-o', 'APT::Update::Error-Mode=any', '-o', 'DPkg::Options::=--force-confold',
         *args, env={**os.environ, 'DEBIAN_FRONTEND': 'noninteractive', 'NEEDRESTART_MODE': 'l'},
@@ -282,6 +283,7 @@ def nginx_main(http, stream, ignored, source=None):
 
 
 def apply_nginx(stage, state, tls, ignored, source=None):
+    print(f'LITE phase: Nginx {"TLS" if tls else "HTTP-01"}', flush=True)
     http = stage / 'nginx-http.inc'
     stream = stage / 'nginx-stream.inc'
     ipv6 = ipv6_available()
@@ -304,6 +306,7 @@ def apply_nginx(stage, state, tls, ignored, source=None):
 
 
 def certificate(domain):
+    print('LITE phase: Certbot HTTP-01', flush=True)
     run('certbot', 'certonly', '--webroot', '--webroot-path', ACME,
         '--cert-name', certificate_name(domain), '-d', domain, '--keep-until-expiring',
         '--non-interactive', '--agree-tos', '--register-unsafely-without-email',
@@ -407,6 +410,7 @@ def applying(stage, paths):
 
 
 def install(source, sha, domains, language, stage):
+    print('LITE phase: Xray archive', flush=True)
     artifact = stage / ARCHIVE
     download(f'https://github.com/XTLS/Xray-core/releases/download/{VERSION}/{ARCHIVE}', artifact)
     payload = stage / 'xray-payload'
@@ -456,6 +460,7 @@ def install(source, sha, domains, language, stage):
         nginx_source = NGINX_MAIN.read_text()
     workers = re.search(r'(?m)^\s*user\s+([^\s;]+)(?:\s+([^\s;]+))?\s*;', nginx_source)
     nginx_group = (workers[2] or workers[1]) if workers else 'nginx'
+    print('LITE phase: UFW', flush=True)
     if not firewall():
         print('ВНИМАНИЕ: порт SSH не подтверждён. UFW не включён автоматически.' if language == 'ru' else
               'WARNING: SSH port could not be confirmed. UFW was not enabled automatically.', file=sys.stderr)
@@ -497,6 +502,7 @@ def install(source, sha, domains, language, stage):
         write(RUNTIME / 'config.json', runtime.read_text(), 0o640)
         os.chown(RUNTIME / 'config.json', 0, user.pw_gid)
         service_files('xhttp' in domains, nginx_group)
+        print('LITE phase: Xray systemd', flush=True)
         systemctl('enable', '--now', SERVICE)
         wait_xray(domains)
         apply_nginx(stage, state, True, legacy, nginx_source)
