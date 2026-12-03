@@ -92,8 +92,7 @@ printf '[Match]\nName=eth0\n[Network]\nDHCP=no\nAddress=10.0.2.15/24\nGateway=10
 for unit in systemd-networkd ssh; do
     ln -sf "/usr/lib/systemd/system/$unit.service" "$root/etc/systemd/system/multi-user.target.wants/$unit.service"
 done
-chroot "$root" ssh-keygen -A >/dev/null
-chroot "$root" update-ca-certificates >/dev/null
+ssh-keygen -A -f "$root" >/dev/null
 truncate -s 8G "$work/disk.raw"
 mkfs.ext4 -q -F -d "$root" "$work/disk.raw"
 chmod 0666 "$work/disk.raw"

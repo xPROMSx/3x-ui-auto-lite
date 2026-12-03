@@ -88,6 +88,7 @@ def main():
     vm = boot()
     try:
         wait_ssh(vm)
+        require('update-ca-certificates', 'guest ACME trust setup')
         require('python3 /root/lite/probe.py seed', 'foreign fixtures')
         choice, names = {
             'reality': ('1', ['reality.lite.example']),
