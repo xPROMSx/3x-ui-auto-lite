@@ -54,7 +54,7 @@ def tls(domain, *, h2=False):
             return conn.getpeercert()['serialNumber']
 
 
-def cover(domain):
+def cover(domain, role):
     curl = ('curl', '--noproxy', '*', '--silent', '--show-error', '--max-time', '10',
             '--resolve', f'{domain}:443:127.0.0.1', '--cacert', ISSUER)
     for path in ('/', '/static/site.css'):
@@ -65,6 +65,11 @@ def cover(domain):
     headers = run('curl', '--noproxy', '*', '-fsSI', '--resolve', f'{domain}:80:127.0.0.1',
                   f'http://{domain}/').stdout.lower()
     assert f'location: https://{domain}/'.encode() in headers
+    public = Path('/var/www/xray-auto-lite') / role
+    section = next(entry.name for entry in sorted(public.iterdir())
+                   if entry.is_dir() and (entry / 'index.html').is_file())
+    headers = run(*curl, '-I', f'https://{domain}/{section}').stdout.lower()
+    assert f'location: /{section}/'.encode() in headers
 
 
 @contextmanager
@@ -174,7 +179,7 @@ def verify(profile, sha, reboot):
         assert all(line.split()[3] == f'127.0.0.1:{port}' for line in listeners.splitlines()
                    if line.split()[3].endswith(f':{port}'))
     for role in roles:
-        cover(state[role]['domain'])
+        cover(state[role]['domain'], role)
         tls(state[role]['domain'], h2=role == 'xhttp')
     if reboot:
         return
@@ -182,7 +187,7 @@ def verify(profile, sha, reboot):
     run('systemctl', 'stop', UNIT)
     try:
         for role in roles:
-            cover(state[role]['domain'])
+            cover(state[role]['domain'], role)
     finally:
         run('systemctl', 'start', UNIT)
     details = state[roles[0]]

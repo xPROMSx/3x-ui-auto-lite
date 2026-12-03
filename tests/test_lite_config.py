@@ -57,6 +57,7 @@ class LiteConfig(unittest.TestCase):
         self.assertIn('listen 127.0.0.1:9443 ssl proxy_protocol;', http)
         self.assertIn('location ^~ /.well-known/acme-challenge/', http)
         self.assertIn('error_page 404 /404.html;', http)
+        self.assertIn('absolute_redirect off;', http)
         bootstrap = config.nginx_http(state, ipv6=False, tls=False)
         self.assertNotIn('ssl_certificate', bootstrap)
         self.assertNotIn('[::]', bootstrap)

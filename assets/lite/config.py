@@ -97,7 +97,8 @@ def nginx_http(state, ipv6, tls):
                   f'    server_name {domain};', f'    ssl_certificate {cert}/fullchain.pem;',
                   f'    ssl_certificate_key {cert}/privkey.pem;',
                   f'    root /var/www/xray-auto-lite/{role};', '    index index.html;',
-                  '    access_log off;', '    error_log /dev/null;', '    error_page 404 /404.html;']
+                  '    absolute_redirect off;', '    access_log off;', '    error_log /dev/null;',
+                  '    error_page 404 /404.html;']
         if role == 'xhttp':
             lines += [f"    location ^~ {data['path']} {{", '        proxy_http_version 2;',
                       '        proxy_set_header Host $host;', '        proxy_set_header X-Real-IP $remote_addr;',
