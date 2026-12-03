@@ -14,7 +14,7 @@ The project builds upon earlier work. Previous authors retain their copyrights a
 
 ### LibreSpeed
 
-The included `assets/diagnostics/librespeed/speedtest.js` and `speedtest_worker.js` components originate from [LibreSpeed](https://github.com/librespeed/speedtest), by Federico Dossena. Their existing headers identify GNU LGPLv3. They retain that license and attribution; see [LGPLv3](LICENSES/LGPL-3.0.txt) and the accompanying [GPLv3](LICENSE) license texts.
+The inherited snapshot's `assets/diagnostics/librespeed/speedtest.js` and `speedtest_worker.js` components originate from [LibreSpeed](https://github.com/librespeed/speedtest), by Federico Dossena. Their existing headers identify GNU LGPLv3. These files are no longer in the active LITE tree; the historical files retain that license and attribution; see [LGPLv3](LICENSES/LGPL-3.0.txt) and the accompanying [GPLv3](LICENSE) license texts.
 
 ### Separately Obtained Software
 
