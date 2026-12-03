@@ -153,16 +153,66 @@ acquire_stack_lock() {
     fi
 }
 
+show_connections() {
+    local library=/usr/local/lib/xray-auto-lite
+    if [[ ! -r $LITE_STATE_DIR/state.json ]]; then
+        ui_text 'No saved connections. Run installation first.\n' 'Нет сохранённых подключений. Сначала выполните установку.\n'
+        return 1
+    fi
+    python3 -c 'import json,sys; sys.path.insert(0,sys.argv[1]); from connections import links; print("\n".join(links(json.load(open(sys.argv[2])))))' \
+        "$library" "$LITE_STATE_DIR/state.json"
+}
+
+install_stack() (
+    local choice role name stage
+    local -a roles=() domains=()
+    check_platform || return
+    ui_text '\nInstallation fully replaces the existing proxy stack.\n' '\nУстановка полностью заменяет существующий прокси-стек.\n'
+    printf '  1. VLESS RAW REALITY Vision\n  2. VLESS XHTTP TLS\n'
+    ui_text '  3. Both connections\n  0. Back\n' '  3. Оба подключения\n  0. Назад\n'
+    ui_prompt
+    IFS= read -r choice || return 1
+    case "$choice" in
+        0) return 0 ;;
+        1) roles=(reality) ;;
+        2) roles=(xhttp) ;;
+        3) roles=(reality xhttp) ;;
+        *) ui_text 'Invalid profile.\n' 'Неверный профиль.\n'; return 1 ;;
+    esac
+    for role in "${roles[@]}"; do
+        ui_text '  %s hostname: ' '  Домен %s: ' "${role^^}"
+        IFS= read -r name || return 1
+        domains+=("--$role=$name")
+    done
+    acquire_stack_lock || return
+    if ! command -v curl >/dev/null || ! command -v python3 >/dev/null ||
+        [[ ! -s /etc/ssl/certs/ca-certificates.crt ]]; then
+        apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update &&
+            DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y --no-install-recommends \
+                ca-certificates curl python3 || return 1
+    fi
+    pin_project_source || return
+    stage=$(mktemp -d) || return
+    trap 'rm -rf -- "$stage"' EXIT
+    curl -q -fsSL --connect-timeout 15 --max-time 180 \
+        "https://codeload.github.com/xPROMSx/Xray-Auto-Lite/tar.gz/$PROJECT_REF" \
+        -o "$stage/source.tar.gz" || { msg_err "Cannot download LITE source $PROJECT_REF."; return 1; }
+    tar -xzf "$stage/source.tar.gz" -C "$stage" --strip-components=1 || return
+    python3 "$stage/assets/lite/install.py" "$PROJECT_REF" "$UI_LANG" "${domains[@]}"
+)
+
 manager_menu() {
     local choice
     while true; do
         ui_header "$(ui_text 'MAIN MENU' 'ГЛАВНОЕ МЕНЮ')" 1
-        ui_text '\n  Installation is under development.\n' '\n  Установка пока в разработке.\n'
+        ui_text '\n  1. Install\n  2. Show connections\n' '\n  1. Установить\n  2. Показать подключения\n'
         ui_back "$(ui_text '  0. Exit' '  0. Выход')"
         printf '\n'; ui_prompt
         IFS= read -r choice || return 0
         case "$choice" in
             0) return 0 ;;
+            1) install_stack || ui_text 'Installation failed.\n' 'Установка завершилась ошибкой.\n' ;;
+            2) show_connections || : ;;
             *) ui_text 'Invalid selection.\n' 'Неверный выбор.\n' ;;
         esac
     done
@@ -170,10 +220,14 @@ manager_menu() {
 
 entrypoint() {
     if (( $# )) || [[ ! -t 0 || ! -t 1 ]]; then
-        printf '%s\n' 'Development version: run interactively; installation is unavailable.' >&2
+        printf '%s\n' 'Run the manager interactively without arguments.' >&2
         return 2
     fi
     select_language || return 0
+    if (( EUID != 0 )); then
+        ui_text 'Run as root.\n' 'Запустите от root.\n' >&2
+        return 1
+    fi
     manager_menu
 }
 

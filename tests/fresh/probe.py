@@ -1,0 +1,206 @@
+"""Private acceptance probes, executed only inside the guest."""
+from contextlib import contextmanager
+import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import uuid
+
+STATE = Path('/etc/xray-auto-lite/state.json')
+XRAY = '/usr/local/lib/xray-auto-lite/xray'
+UNIT = 'xray-auto-lite.service'
+ISSUER = '/root/lite/issuer.crt'
+FIXTURE_IP = '93.184.216.34'
+FOREIGN = {
+    '/etc/nginx/stream-sni.d/telemt-web-manager.conf': 'foreign.lite.example twm_frontend;\n',
+    '/etc/nginx/stream-upstreams.d/telemt-web-manager.conf':
+        'upstream twm_frontend { server 127.0.0.1:7444; }\n',
+}
+FOREIGN_CERT = Path('/etc/letsencrypt/live/foreign-fixture/cert.pem')
+
+
+def run(*args, data=None, check=True, env=None):
+    return subprocess.run(args, input=data, capture_output=True, timeout=100, check=check, env=env)
+
+
+def seed():
+    for name, value in FOREIGN.items():
+        path = Path(name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(value)
+    FOREIGN_CERT.parent.mkdir(parents=True)
+    run('openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2',
+        '-keyout', str(FOREIGN_CERT.parent / 'privkey.pem'), '-out', str(FOREIGN_CERT),
+        '-subj', '/CN=foreign.lite.example')
+    FOREIGN_CERT.with_suffix('.sha256').write_text(hashlib.sha256(FOREIGN_CERT.read_bytes()).hexdigest())
+
+
+def tls(domain, *, h2=False):
+    context = ssl.create_default_context(cafile=ISSUER)
+    if h2:
+        context.set_alpn_protocols(['h2'])
+    with socket.create_connection(('127.0.0.1', 443), timeout=10) as conn:
+        with context.wrap_socket(conn, server_hostname=domain) as conn:
+            if h2:
+                assert conn.selected_alpn_protocol() == 'h2'
+            return conn.getpeercert()['serialNumber']
+
+
+def cover(domain):
+    curl = ('curl', '--noproxy', '*', '--silent', '--show-error', '--max-time', '10',
+            '--resolve', f'{domain}:443:127.0.0.1', '--cacert', ISSUER)
+    for path in ('/', '/static/site.css'):
+        assert run(*curl, '-f', f'https://{domain}{path}').stdout
+    missing = run(*curl, '-w', '\n%{http_code}', f'https://{domain}/missing-ci-page').stdout
+    custom = run(*curl, '-f', f'https://{domain}/404.html').stdout
+    assert missing == custom + b'\n404'
+    headers = run('curl', '--noproxy', '*', '-fsSI', '--resolve', f'{domain}:80:127.0.0.1',
+                  f'http://{domain}/').stdout.lower()
+    assert f'location: https://{domain}/'.encode() in headers
+
+
+@contextmanager
+def client(state, role, wrong_uuid=False):
+    details = state[role]
+    user = {'id': str(uuid.uuid4()) if wrong_uuid else state['client']['uuid'], 'encryption': 'none'}
+    if role == 'reality':
+        user['flow'] = 'xtls-rprx-vision'
+        stream = {'network': 'tcp', 'security': 'reality', 'realitySettings': {
+            'serverName': details['domain'], 'fingerprint': 'firefox',
+            'password': details['public_key'], 'shortId': details['short_id']}}
+    else:
+        stream = {'network': 'xhttp', 'security': 'tls', 'tlsSettings': {
+            'serverName': details['domain'], 'fingerprint': 'firefox', 'alpn': ['h2']},
+            'xhttpSettings': {'path': details['path'], 'mode': 'stream-one'}}
+    with socket.socket() as reserve:
+        reserve.bind(('127.0.0.1', 0))
+        port = reserve.getsockname()[1]
+    config = {'log': {'loglevel': 'none'}, 'inbounds': [{
+        'listen': '127.0.0.1', 'port': port, 'protocol': 'socks'}],
+        'outbounds': [{'protocol': 'vless', 'streamSettings': stream,
+                       'settings': {'vnext': [{'address': '127.0.0.1', 'port': 443, 'users': [user]}]}}]}
+    with tempfile.NamedTemporaryFile(mode='w', suffix='.json') as out:
+        json.dump(config, out)
+        out.flush()
+        process = subprocess.Popen([XRAY, 'run', '-config', out.name], stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, env={**os.environ, 'SSL_CERT_FILE': ISSUER})
+        try:
+            for _ in range(50):
+                if process.poll() is not None:
+                    raise RuntimeError('Xray client configuration rejected')
+                try:
+                    with socket.create_connection(('127.0.0.1', port), timeout=1):
+                        break
+                except ConnectionRefusedError:
+                    time.sleep(.1)
+            else:
+                raise RuntimeError('Xray client did not start its SOCKS listener')
+            yield ('curl', '-fsS', '--max-time', '12', '--noproxy', '',
+                   '--proxy', f'socks5h://127.0.0.1:{port}', f'http://{FIXTURE_IP}:18081/')
+        finally:
+            process.terminate()
+            process.wait(timeout=10)
+
+
+def transports(state, roles):
+    payload = os.urandom(2 * 1024 * 1024)
+
+    class Origin(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def respond(self, content):
+            self.send_response(200)
+            self.send_header('Content-Length', str(len(content)))
+            self.end_headers()
+            self.wfile.write(content)
+
+        def do_GET(self):
+            self.respond(payload)
+
+        def do_POST(self):
+            uploaded = self.rfile.read(int(self.headers['Content-Length']))
+            self.respond(hashlib.sha256(uploaded).hexdigest().encode())
+
+    # A local test destination using a non-private address exercises freedom
+    # without weakening or bypassing the installer's private-address rules.
+    run('ip', 'addr', 'add', FIXTURE_IP + '/32', 'dev', 'lo')
+    with ThreadingHTTPServer((FIXTURE_IP, 18081), Origin) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            for role in roles:
+                with client(state, role) as curl:
+                    assert hashlib.sha256(run(*curl).stdout).digest() == hashlib.sha256(payload).digest()
+                    assert run(*curl, '--data-binary', '@-', data=payload).stdout == hashlib.sha256(payload).hexdigest().encode()
+                with client(state, role, wrong_uuid=True) as curl:
+                    assert run(*curl, check=False).returncode != 0
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def verify(profile, sha, reboot):
+    roles = tuple(['reality', 'xhttp'] if profile == 'both' else [profile])
+    state = json.loads(STATE.read_text())
+    assert state['identity'] == 'xray-auto-lite' and state['source_sha'] == sha
+    assert set(state).intersection(('reality', 'xhttp')) == set(roles)
+    assert STATE.stat().st_mode & 0o777 == 0o600 and STATE.stat().st_uid == 0
+    run('systemctl', 'is-enabled', UNIT, 'nginx.service', 'certbot.timer')
+    run('systemctl', 'is-active', UNIT, 'nginx.service', 'certbot.timer')
+    status = run('ufw', 'status', env={**os.environ, 'LC_ALL': 'C'}).stdout
+    assert b'Status: active' in status and b'2222/tcp' in status
+    for name, value in FOREIGN.items():
+        assert Path(name).read_text() == value
+    assert hashlib.sha256(FOREIGN_CERT.read_bytes()).hexdigest() == FOREIGN_CERT.with_suffix('.sha256').read_text()
+    assert run('runuser', '-u', 'nginx', '--', 'test', '!', '-r', '/etc/xray-auto-lite-runtime/config.json').returncode == 0
+    pid = run('systemctl', 'show', '-p', 'MainPID', '--value', UNIT).stdout.strip().decode()
+    assert Path('/proc', pid).stat().st_uid != 0
+    if 'xhttp' in roles:
+        uds = Path('/run/xray-auto-lite-socket/xhttp.sock')
+        assert uds.is_socket() and uds.stat().st_mode & 0o777 == 0o660
+        run('runuser', '-u', 'nginx', '--', 'test', '-w', str(uds))
+        run('runuser', '-u', 'nobody', '--', 'test', '!', '-w', str(uds))
+    listeners = run('ss', '-Hlnpt').stdout.decode()
+    for port in (7443, 8443, 9443):
+        assert all(line.split()[3] == f'127.0.0.1:{port}' for line in listeners.splitlines()
+                   if line.split()[3].endswith(f':{port}'))
+    for role in roles:
+        cover(state[role]['domain'])
+        tls(state[role]['domain'], h2=role == 'xhttp')
+    if reboot:
+        return
+    transports(state, roles)
+    run('systemctl', 'stop', UNIT)
+    try:
+        for role in roles:
+            cover(state[role]['domain'])
+    finally:
+        run('systemctl', 'start', UNIT)
+    details = state[roles[0]]
+    domain = details['domain']
+    serial = tls(domain)
+    invocation = run('systemctl', 'show', '-p', 'InvocationID', '--value', UNIT).stdout
+    run('certbot', 'renew', '--cert-name', details['certificate'], '--force-renewal', '--non-interactive')
+    for _ in range(30):
+        if tls(domain) != serial:
+            break
+        time.sleep(.2)
+    else:
+        raise RuntimeError('Nginx did not load the renewed certificate')
+    assert run('systemctl', 'show', '-p', 'InvocationID', '--value', UNIT).stdout == invocation
+
+
+if __name__ == '__main__':
+    if sys.argv[1] == 'seed':
+        seed()
+    else:
+        verify(sys.argv[2], sys.argv[3], reboot=sys.argv[1] == 'reboot')

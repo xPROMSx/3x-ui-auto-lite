@@ -77,7 +77,7 @@ class Foundation(unittest.TestCase):
             result = self.shell('acquire_stack_lock "$1"', directory)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-    def test_bilingual_menu_and_development_entrypoint(self):
+    def test_bilingual_menu_and_interactive_entrypoint(self):
         for choice, label in (('1', 'MAIN MENU'), ('2', 'ГЛАВНОЕ МЕНЮ')):
             result = self.shell('select_language && manager_menu', input=choice + '\n0\n')
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -86,4 +86,4 @@ class Foundation(unittest.TestCase):
             self.assertIn(label, result.stdout)
         result = subprocess.run(['bash', str(SCRIPT), '-install', 'y'], capture_output=True, text=True, timeout=5)
         self.assertEqual(result.returncode, 2)
-        self.assertIn('installation is unavailable', result.stderr)
+        self.assertIn('Run the manager interactively', result.stderr)
