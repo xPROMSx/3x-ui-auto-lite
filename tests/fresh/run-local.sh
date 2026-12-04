@@ -35,7 +35,7 @@ if [[ ! -s $rootfs ]]; then
 fi
 source_dir=$(mktemp -d)
 trap 'rm -rf -- "$source_dir"' EXIT
-git archive --format=tar.gz "$sha" > "$source_dir/source.tar.gz"
+git archive --format=tar.gz --prefix=xray-auto-lite/ "$sha" > "$source_dir/source.tar.gz"
 printf '%s\n' "$sha" > "$source_dir/sha"
 printf 'Local Fresh commit: %s\n' "$sha"
 docker run --rm --device=/dev/kvm -w /workspace \
