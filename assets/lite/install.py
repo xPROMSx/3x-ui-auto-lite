@@ -1,7 +1,7 @@
 """Install the LITE stack on a dedicated host."""
 # Copyright (C) 2026 xPROMSx contributors
 # SPDX-License-Identifier: GPL-3.0-only
-# Adapted from 3x-ui Auto Nginx (mozaroc/3x-ui-pro, GFW4Fun/x-ui-pro).
+# Adapted from 3X-UI AUTO NGINX.
 # See THIRD_PARTY_NOTICES.md and docs/NOTICE.md.
 import argparse
 from contextlib import closing
@@ -248,7 +248,7 @@ def legacy_nginx_paths():
 
 
 def nginx_main(http, stream, ignored, source=None):
-    # Start with the installed configuration, as AUTO NGINX did. Replace only
+    # Start with the installed configuration. Replace only
     # the known router and loader directives and insert our two includes.
     config = NGINX_MAIN.read_text() if source is None else source
     config = re.sub(r'(?m)^[ \t]*load_module[ \t]+(?:/usr/lib/nginx/)?modules/ngx_stream_module\.so[ \t]*;[ \t]*\n?', '', config)

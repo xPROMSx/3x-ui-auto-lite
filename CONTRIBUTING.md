@@ -1,6 +1,6 @@
 # Contributing to XRAY AUTO LITE
 
-**Development status:** the first installer requires CI and clean-VPS acceptance before release. Do not run the inherited AUTO NGINX installer or publish LITE before acceptance.
+**Development status:** the first stable release requires CI and clean-VPS acceptance.
 
 ## Development
 
@@ -36,10 +36,6 @@ time bash tests/fresh/run-local.sh ubuntu:26.04 both compatibility
 ```
 
 For bugs: reproduce RED, minimal fix, same test GREEN, then applicable suite. Do not weaken assertions or skip tests to obtain green. CI at final HEAD and the agreed acceptance level are required before merge. Report PASS / FAIL / IN PROGRESS / NOT RUN / BLOCKED accurately.
-
-## Historical implementation
-
-The pre-foundation snapshot is available at https://github.com/xPROMSx/Xray-Auto-Lite/tree/e15eae411671d6ea069f67f29bad8f40cbdcf897. Old scripts, tests and workflows describe the panel-based implementation, not supported LITE behavior. Reuse relevant code and port its applicable coverage when the corresponding feature is implemented. Do not retain obsolete feature contracts or re-enable old publication workflows.
 
 ## Release
 
