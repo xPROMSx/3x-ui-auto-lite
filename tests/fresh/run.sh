@@ -86,7 +86,7 @@ root=$work/root
 rm -f "$root"/{.dockerenv,usr/sbin/policy-rc.d,etc/apt/apt.conf.d/docker-clean}
 mkdir -p "$root"/{root/lite,etc/systemd/network,etc/systemd/system/multi-user.target.wants,etc/letsencrypt,etc/ssh/sshd_config.d,usr/lib/modules,usr/local/share/ca-certificates}
 cp -a "/lib/modules/$version" "$root/usr/lib/modules/"
-cp "$workspace/xray-latest.sh" "$workspace/tests/fresh/probe.py" "$work/issuer.crt" "$root/root/lite/"
+cp "$workspace/xray-latest.sh" "$workspace/tests/fresh/probe.py" "$workspace/tests/fresh/fixtures.py" "$work/issuer.crt" "$root/root/lite/"
 cp "$work/pebble/acme.crt" "$root/usr/local/share/ca-certificates/lite-acme.crt"
 cp "$work/issuer.crt" "$root/usr/local/share/ca-certificates/lite-issuer.crt"
 if [[ -f $work/mihomo ]]; then cp "$work/mihomo" "$root/root/lite/mihomo"; fi

@@ -336,6 +336,28 @@ def lifecycle(default_uris, default_urls, before, roles):
         os.close(master)
 
 
+@contextmanager
+def mihomo_dns(resolver=Path('/etc/resolv.conf'), endpoint=('127.0.0.1', 53)):
+    # Mihomo queries DNS directly; the guest's /etc/hosts entries are not used.
+    from socketserver import UDPServer
+    from fixtures import DNS, TCPDNS, TCPServer
+
+    previous = resolver.read_bytes()
+    with UDPServer(endpoint, DNS) as udp, TCPServer(endpoint, TCPDNS) as tcp:
+        workers = [threading.Thread(target=server.serve_forever, daemon=True) for server in (udp, tcp)]
+        for worker in workers:
+            worker.start()
+        try:
+            resolver.write_text('nameserver 127.0.0.1\n')
+            yield udp.server_address
+        finally:
+            resolver.write_bytes(previous)
+            udp.shutdown()
+            tcp.shutdown()
+            for worker in workers:
+                worker.join()
+
+
 def transports(uris, roles, profiles, clash, state, urls):
     payload = os.urandom(2 * 1024 * 1024)
 
@@ -376,13 +398,14 @@ def transports(uris, roles, profiles, clash, state, urls):
             if len(roles) == 2:
                 lifecycle(uris, urls, state, roles)
                 mihomo = '/root/lite/mihomo'
-                for node in clash['proxies']:
-                    selection = dict(clash)
-                    selection['proxy-groups'] = [dict(clash['proxy-groups'][0], proxies=[node['name']] +
-                        [name for name in clash['proxy-groups'][0]['proxies'] if name != node['name']])]
-                    with imported_client(mihomo, selection, 7890) as curl:
-                        role = 'XHTTP' if node['network'] == 'xhttp' else 'REALITY'
-                        assert hashlib.sha256(run(*curl, scenario=f'imported Mihomo {role} traffic').stdout).digest() == hashlib.sha256(payload).digest()
+                with mihomo_dns():
+                    for node in clash['proxies']:
+                        selection = dict(clash)
+                        selection['proxy-groups'] = [dict(clash['proxy-groups'][0], proxies=[node['name']] +
+                            [name for name in clash['proxy-groups'][0]['proxies'] if name != node['name']])]
+                        with imported_client(mihomo, selection, 7890) as curl:
+                            role = 'XHTTP' if node['network'] == 'xhttp' else 'REALITY'
+                            assert hashlib.sha256(run(*curl, scenario=f'imported Mihomo {role} traffic').stdout).digest() == hashlib.sha256(payload).digest()
         finally:
             server.shutdown()
             thread.join()

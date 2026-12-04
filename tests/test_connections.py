@@ -298,3 +298,28 @@ print('followup received')
             with patch.object(probe, 'subscriptions', return_value=([], {}, [b'changed', *payloads[1:]])):
                 with self.assertRaises(AssertionError):
                     probe.verify_saved_subscriptions(snapshot, state, ('xhttp',))
+
+    def test_guest_mihomo_dns_uses_fixture_and_restores_resolver(self):
+        import socket
+        import struct
+        import tempfile
+        from unittest.mock import patch
+        probe = fixture('probe')
+        dns = fixture('fixtures')
+        question = (b'\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00'
+                    b'\x07reality\x04lite\x07example\x00\x00\x01\x00\x01')
+        with tempfile.TemporaryDirectory() as tmp:
+            resolver = Path(tmp) / 'resolv.conf'
+            resolver.write_text('nameserver 192.0.2.1\n')
+            with patch.dict(sys.modules, {'fixtures': dns}):
+                with self.assertRaisesRegex(RuntimeError, 'fixture failure'):
+                    with probe.mihomo_dns(resolver, ('127.0.0.1', 0)) as address:
+                        self.assertEqual(resolver.read_text(), 'nameserver 127.0.0.1\n')
+                        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                            sock.settimeout(2)
+                            sock.sendto(question, address)
+                            response = sock.recv(512)
+                        self.assertEqual(struct.unpack_from('!H', response, 6)[0], 1)
+                        self.assertEqual(response[-4:], socket.inet_aton('127.0.0.1'))
+                        raise RuntimeError('fixture failure')
+            self.assertEqual(resolver.read_text(), 'nameserver 192.0.2.1\n')
