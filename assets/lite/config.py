@@ -109,6 +109,7 @@ def nginx_http(state, ipv6, tls):
                       '        default_type application/octet-stream;',
                       '        add_header Cache-Control "no-store" always;', '    }']
         if role == 'xhttp':
+            lines += ['    http2_body_preread_size 128k;', '    client_body_buffer_size 2m;']
             lines += [f"    location ^~ {data['path']} {{", '        proxy_http_version 2;',
                       '        proxy_set_header Host $host;', '        proxy_set_header X-Real-IP $remote_addr;',
                       '        proxy_set_header X-Forwarded-For $remote_addr;',
