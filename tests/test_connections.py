@@ -115,3 +115,16 @@ print('followup received')
         self.assertEqual(diagnose(b'qemu: failed to initialize kvm: Device or resource busy\nprivate'),
                          'KVM initialization failed (device or resource busy)')
         self.assertEqual(diagnose(b'unrecognized private message'), 'unclassified QEMU error')
+
+    def test_cold_boot_restores_lost_kvm_access_before_launch(self):
+        from unittest.mock import patch
+
+        fresh = fixture('acceptance')
+        with patch.object(fresh.os, 'access', side_effect=[True, False, True]), \
+             patch.object(fresh.subprocess, 'run') as command:
+            fresh.require_kvm_access()
+            command.assert_not_called()
+            fresh.require_kvm_access()
+            command.assert_called_once_with(
+                ['sudo', '-n', 'setfacl', '-m', f'u:{fresh.os.getuid()}:rw', '/dev/kvm'],
+                capture_output=True, check=True)

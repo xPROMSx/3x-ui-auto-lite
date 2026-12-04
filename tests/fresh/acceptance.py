@@ -101,7 +101,22 @@ def qemu_failure(stderr):
                 'unclassified QEMU error' if stderr else 'no QEMU stderr')
 
 
+def require_kvm_access():
+    device = '/dev/kvm'
+    mode = os.R_OK | os.W_OK
+    if not os.access(device, mode):
+        try:
+            subprocess.run(['sudo', '-n', 'setfacl', '-m', f'u:{os.getuid()}:rw', device],
+                           capture_output=True, check=True)
+        except subprocess.CalledProcessError as error:
+            raise RuntimeError(f'Cannot restore /dev/kvm ACL (exit {error.returncode})') from None
+        if not os.access(device, mode):
+            raise RuntimeError('/dev/kvm remains inaccessible after restoring the runner ACL')
+        print('Restored runner access to /dev/kvm', flush=True)
+
+
 def boot(phase):
+    require_kvm_access()
     with (WORK / f'{phase}.serial.private.log').open('wb') as serial, \
          (WORK / f'{phase}.qemu.private.log').open('wb') as stderr:
         return subprocess.Popen(['qemu-system-x86_64', '-accel', 'kvm', '-cpu', 'host',
