@@ -76,6 +76,18 @@ def manager_session(args, initial, timeout):
 
 def qemu_failure(stderr):
     # Publish categories from QEMU stderr, never guest serial output or raw paths.
+    kvm = re.search(rb'failed to initialize kvm: ([A-Za-z/ ]+)', stderr, re.IGNORECASE)
+    if kvm:
+        errors = {
+            'permission denied', 'operation not permitted', 'device or resource busy',
+            'no such file or directory', 'no such device', 'input/output error',
+            'invalid argument', 'cannot allocate memory', 'no space left on device',
+            'function not implemented', 'operation not supported', 'bad file descriptor',
+            'resource temporarily unavailable',
+        }
+        code = kvm[1].decode('ascii').lower().strip()
+        if code in errors:
+            return f'KVM initialization failed ({code})'
     reasons = {
         b'Could not set up host forwarding rule': 'host forwarding setup failed',
         b'Failed to get "write" lock': 'disk is still locked for writing',

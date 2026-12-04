@@ -112,4 +112,6 @@ print('followup received')
                          'host forwarding setup failed')
         self.assertEqual(diagnose(b'Failed to get "write" lock: /tmp/private'),
                          'disk is still locked for writing')
+        self.assertEqual(diagnose(b'qemu: failed to initialize kvm: Device or resource busy\nprivate'),
+                         'KVM initialization failed (device or resource busy)')
         self.assertEqual(diagnose(b'unrecognized private message'), 'unclassified QEMU error')
