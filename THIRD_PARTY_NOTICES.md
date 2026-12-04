@@ -22,4 +22,6 @@ The client export generator supplied for LITE was developed using the client pro
 
 ### Separately Obtained Software
 
+The installer downloads [Loyalsoldier/v2ray-rules-dat](https://github.com/Loyalsoldier/v2ray-rules-dat) geodata separately from its published releases. The upstream repository is distributed under GPLv3; its databases and upstream notices are not included in this repository.
+
 The inherited snapshot obtains the official [3x-ui](https://github.com/MHSanaei/3x-ui) panel separately and retains its GNU GPLv3 license. Other separately obtained software, including Xray, nginx, AdGuard Home, Certbot and system packages, retains its respective upstream licenses. None is relicensed by xPROMSx through this repository. The approved target removes the panel and obtains Xray-core directly; inherited source notices remain applicable.

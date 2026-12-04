@@ -56,6 +56,8 @@ def manager_session(args, initial, timeout):
                     proc.wait(timeout=max(0, deadline - time.monotonic()))
                     return subprocess.CompletedProcess(args, proc.returncode, bytes(output))
                 output.extend(chunk)
+                if followup == 0 and re.search(rb'(?m)^Installation failed\.\r?$', output):
+                    return subprocess.CompletedProcess(args, 1, bytes(output))
                 if followup == 0 and len(MAIN_MENU.findall(output)) >= 2:
                     proc.stdin.write(b'2\n')
                     proc.stdin.flush()
@@ -158,10 +160,21 @@ def wait_ssh(vm, phase):
         if ssh('test "$(cat /proc/1/comm)" = systemd').returncode == 0:
             return
         time.sleep(1)
+    serial = (WORK / f'{phase}.serial.private.log').read_bytes()
+    if (b'ordering cycle' in serial.lower() and b'lite-dot-fixture.service' in serial
+            and b'systemd-resolved.service' in serial):
+        raise RuntimeError('SSH on guest port 2222 did not become ready; systemd logged an ordering cycle '
+                           'and both lite-dot-fixture.service and systemd-resolved.service')
     raise RuntimeError('SSH on guest port 2222 did not become ready')
 
 
-def require(command, phase, **kwargs):
+def security_results(output):
+    matches = re.findall(rb'(?m)^Security (Fail2ban|APT|DNS-over-TLS|swap): '
+                         rb'(configured|FAILED|existing SSH jail preserved|existing swap preserved)(?=[:\r\n]|$)', output)
+    return {name.decode(): result.decode() for name, result in matches}
+
+
+def require(command, phase, *, security_output=b'', **kwargs):
     try:
         result = ssh(command, **kwargs)
     except subprocess.TimeoutExpired as error:
@@ -170,14 +183,22 @@ def require(command, phase, **kwargs):
     if result.returncode:
         # Keep raw output private. Report only fixed probe names / source lines.
         (WORK / 'probe.private.log').write_bytes(result.stdout + result.stderr)
-        details = re.search(rb'(?m)^LITE probe failure: scenario=([A-Za-z0-9 _-]+) line=([0-9]+) exit=([0-9]+)\r?$', result.stderr)
+        details = re.search(rb'(?m)^LITE probe failure: scenario=([A-Za-z0-9 _=.,:/-]{1,160}) line=([0-9]+) exit=([0-9]+)\r?$', result.stderr)
         if details:
             scenario, line, code = (item.decode('ascii') for item in details.groups())
-            raise RuntimeError(f'{phase}: {scenario} at probe.py:{line} (exit {code})')
+            component = scenario.split(' ', 1)[0]
+            results = security_results(security_output)
+            suffix = f'; Security {component}={results.get(component, "not reported")}' if component in (
+                'Fail2ban', 'APT', 'DNS-over-TLS', 'swap') else ''
+            raise RuntimeError(f'{phase}: {scenario} at probe.py:{line} (exit {code}){suffix}')
         frames = re.findall(rb'File "/root/lite/probe.py", line ([0-9]+)', result.stderr)
         where = f' (probe.py:{frames[-1].decode()})' if frames else ''
         raise RuntimeError(f'{phase} failed{where} (exit {result.returncode})')
     print(f'{phase}: PASS', flush=True)
+    for marker in (b'APT mixed masks and rollback: PASS', b'Nginx unattended upgrade: PASS',
+                   b'Nginx unattended upgrade: BLOCKED (no previous compatible Stable package)'):
+        if marker in result.stdout:
+            print(marker.decode('ascii'), flush=True)
     return result.stdout
 
 
@@ -199,7 +220,9 @@ def installer_failure(output):
             if type(failure.get(field)) is int:
                 details.append(f'{field}={failure[field]}')
         break
-    return ': '.join((last_phase(output), ', '.join(details) or 'manager did not emit matching installed links'))
+    statuses = ', '.join(f'{name}={value}' for name, value in security_results(output).items())
+    return ': '.join((last_phase(output), ', '.join(details) or 'manager did not emit matching installed links')) + (
+        '; Security ' + statuses if statuses else '')
 
 
 def timeout_stage(output):
@@ -221,12 +244,18 @@ def main():
             require('python3 /root/lite/probe.py seed', 'foreign fixtures')
         else:
             require('test ! -e /etc/nginx/nginx.conf', 'clean Nginx precondition')
+        if profile == 'both':
+            require('systemctl stop apt-daily.timer apt-daily-upgrade.timer && '
+                    'systemctl mask apt-daily.timer apt-daily-upgrade.timer && '
+                    'test "$(systemctl is-enabled apt-daily.timer)" = masked && '
+                    'test "$(systemctl is-enabled apt-daily-upgrade.timer)" = masked',
+                    'HostUp APT timer masks')
         choice, names = {
             'reality': ('1', ['reality.lite.example']),
             'both': ('3', ['reality.lite.example', 'xhttp.lite.example']),
             'xhttp': ('2', ['xhttp.lite.example']),
         }[profile]
-        initial = ('\n'.join(['1', '1', choice, *names]) + '\n').encode()
+        initial = ('\n'.join(['1', '1', choice, *names, 'Y']) + '\n').encode()
         command = 'NO_COLOR=1 XRAY_AUTO_REF=' + shlex.quote(sha) + ' bash /root/lite/xray-latest.sh'
         with duration('Installation and manager'):
             try:
@@ -251,14 +280,15 @@ def main():
         print('interactive installer: PASS', flush=True)
         with duration('Checks'):
             require(f'python3 /root/lite/probe.py verify {profile} {sha} {mode}', 'TLS, firewall, transports and renewal',
-                    timeout=360, input=b'\n'.join(links[:len(names)] + urls[:3]) + b'\n')
+                    timeout=900, input=b'\n'.join(links[:len(names)] + urls[:3]) + b'\n', security_output=output)
         with duration('Reboot'):
             ssh('systemctl poweroff')
             vm.wait(timeout=45)
             vm = boot('cold boot')
             wait_ssh(vm, 'cold boot')
         with duration('Post-reboot checks'):
-            require(f'python3 /root/lite/probe.py reboot {profile} {sha} {mode}', 'reboot and saved service state', timeout=180)
+            require(f'python3 /root/lite/probe.py reboot {profile} {sha} {mode}', 'reboot and saved service state',
+                    timeout=180, security_output=output)
     finally:
         if vm.poll() is None:
             vm.terminate()

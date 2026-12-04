@@ -60,6 +60,12 @@ class LiteConfig(unittest.TestCase):
         self.assertIn('proxy_pass http://lite_xhttp_socket;', http)
         self.assertIn('listen 127.0.0.1:7443 ssl proxy_protocol;', http)
         self.assertIn('listen 127.0.0.1:9443 ssl proxy_protocol;', http)
+        xhttp_server = http.split('listen 127.0.0.1:7443 ssl proxy_protocol;', 1)[1].split('\n}', 1)[0]
+        reality_server = http.split('listen 127.0.0.1:9443 ssl proxy_protocol;', 1)[1].split('\n}', 1)[0]
+        for directive in ('http2_body_preread_size 128k;', 'client_body_buffer_size 2m;'):
+            with self.subTest(directive=directive):
+                self.assertIn(directive, xhttp_server)
+                self.assertNotIn(directive, reality_server)
         self.assertIn('location ^~ /.well-known/acme-challenge/', http)
         self.assertIn('error_page 404 /404.html;', http)
         self.assertEqual(http.count('alias /var/www/xray-auto-lite-subscriptions/;'), 1)
@@ -69,6 +75,12 @@ class LiteConfig(unittest.TestCase):
         bootstrap = config.nginx_http(state, ipv6=False, tls=False)
         self.assertNotIn('ssl_certificate', bootstrap)
         self.assertNotIn('[::]', bootstrap)
+        self.assertNotIn('http2_body_preread_size', bootstrap)
+        self.assertNotIn('client_body_buffer_size', bootstrap)
+        xhttp_only = config.nginx_http({'xhttp': state['xhttp']}, ipv6=False, tls=True)
+        xhttp_only_server = xhttp_only.split('listen 127.0.0.1:7443 ssl proxy_protocol;', 1)[1].split('\n}', 1)[0]
+        self.assertIn('http2_body_preread_size 128k;', xhttp_only_server)
+        self.assertIn('client_body_buffer_size 2m;', xhttp_only_server)
 
     def test_domain_validation(self):
         for value in ('example.com', 'xn--d1acufc.xn--p1ai', 'a-b.example'):
@@ -105,6 +117,20 @@ class LiteConfig(unittest.TestCase):
                 rules = result['routing']['rules']
                 self.assertTrue(any('geoip:private' in rule.get('ip', []) for rule in rules))
                 self.assertTrue(any('bittorrent' in rule.get('protocol', []) for rule in rules))
+                self.assertEqual(result['routing']['domainStrategy'], 'AsIs')
+                self.assertEqual(result['outbounds'][0]['settings']['finalRules'], [{
+                    'action': 'block', 'ip': ['geoip:private', 'geoip:ru'],
+                    'delay': 0, 'logLevel': 'none'}])
+                self.assertTrue(any(rule.get('ip') == ['geoip:private', 'geoip:ru'] and
+                                    rule['outboundTag'] == 'blocked' for rule in rules))
+                self.assertTrue(any(rule.get('domain') == [
+                    'geosite:category-ru', 'domain:ipify.org', 'domain:ifconfig.me',
+                    'full:checkip.amazonaws.com', 'domain:ipapi.is', 'domain:iplocate.io',
+                    'domain:ip.sb', 'domain:2gis.com'] and rule['outboundTag'] == 'blocked'
+                                    for rule in rules))
+                for inbound in result['inbounds']:
+                    self.assertEqual(inbound['sniffing'], {'enabled': True,
+                        'destOverride': ['http', 'tls', 'quic'], 'routeOnly': True})
 
     def test_active_clients_and_empty_inbounds(self):
         reality = {'domain': 'r.example.org', 'private_key': 'private', 'short_id': 'aa'}

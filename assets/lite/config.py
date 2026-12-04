@@ -109,6 +109,7 @@ def nginx_http(state, ipv6, tls):
                       '        default_type application/octet-stream;',
                       '        add_header Cache-Control "no-store" always;', '    }']
         if role == 'xhttp':
+            lines += ['    http2_body_preread_size 128k;', '    client_body_buffer_size 2m;']
             lines += [f"    location ^~ {data['path']} {{", '        proxy_http_version 2;',
                       '        proxy_set_header Host $host;', '        proxy_set_header X-Real-IP $remote_addr;',
                       '        proxy_set_header X-Forwarded-For $remote_addr;',
@@ -122,6 +123,7 @@ def nginx_http(state, ipv6, tls):
 
 def xray_config(state):
     active_ids = [client['uuid'] for client in state['clients'] if client['enabled']]
+    blocked_ips = ['geoip:private', 'geoip:ru']
     inbounds = []
     if 'reality' in state:
         reality = state['reality']
@@ -135,7 +137,7 @@ def xray_config(state):
                                     'serverNames': [reality['domain']], 'privateKey': reality['private_key'],
                                     'shortIds': [reality['short_id']]},
             },
-            'sniffing': {'enabled': True, 'destOverride': ['http', 'tls'], 'routeOnly': True},
+            'sniffing': {'enabled': True, 'destOverride': ['http', 'tls', 'quic'], 'routeOnly': True},
         })
     if 'xhttp' in state:
         xhttp = state['xhttp']
@@ -145,14 +147,18 @@ def xray_config(state):
             'streamSettings': {'network': 'xhttp', 'security': 'none',
                                'xhttpSettings': {'path': xhttp['path'], 'mode': 'stream-up'},
                                'sockopt': {'trustedXForwardedFor': ['X-Forwarded-For']}},
-            'sniffing': {'enabled': True, 'destOverride': ['http', 'tls'], 'routeOnly': True},
+            'sniffing': {'enabled': True, 'destOverride': ['http', 'tls', 'quic'], 'routeOnly': True},
         })
     return {
         'log': {'access': 'none', 'loglevel': 'error'}, 'inbounds': inbounds,
-        'outbounds': [{'tag': 'direct', 'protocol': 'freedom'},
+        'outbounds': [{'tag': 'direct', 'protocol': 'freedom', 'settings': {'finalRules': [
+                          {'action': 'block', 'ip': blocked_ips, 'delay': 0, 'logLevel': 'none'}]}},
                       {'tag': 'blocked', 'protocol': 'blackhole'}],
-        'routing': {'domainStrategy': 'IPIfNonMatch', 'rules': [
-            {'type': 'field', 'ip': ['geoip:private'], 'outboundTag': 'blocked'},
+        'routing': {'domainStrategy': 'AsIs', 'rules': [
+            {'type': 'field', 'ip': blocked_ips, 'outboundTag': 'blocked'},
             {'type': 'field', 'protocol': ['bittorrent'], 'outboundTag': 'blocked'},
+            {'type': 'field', 'domain': ['geosite:category-ru', 'domain:ipify.org',
+                'domain:ifconfig.me', 'full:checkip.amazonaws.com', 'domain:ipapi.is',
+                'domain:iplocate.io', 'domain:ip.sb', 'domain:2gis.com'], 'outboundTag': 'blocked'},
         ]},
     }

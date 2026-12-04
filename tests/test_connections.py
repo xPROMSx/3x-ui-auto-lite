@@ -109,6 +109,15 @@ print('followup received')
         self.assertEqual(result.returncode, 0)
         self.assertIn(b'followup received', result.stdout)
 
+    def test_fresh_manager_stops_when_installation_fails(self):
+        session = fixture('acceptance')
+        child = ("import sys, time; sys.stdin.readline(); "
+                 "print('LITE phase: project source\\nInstallation failed.', flush=True); time.sleep(10)")
+        result = session.manager_session([sys.executable, '-c', child], b'install\n', timeout=1)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(session.installer_failure(result.stdout),
+                         'project source: manager did not emit matching installed links')
+
     def test_fresh_timeout_keeps_partial_output_and_reports_only_last_safe_stage(self):
         session = fixture('acceptance')
         child = ("import sys, time; sys.stdin.readline(); "
@@ -279,6 +288,155 @@ print('followup received')
                     session.require('private', 'transport')
                 self.assertNotIn('secret-token', str(reported.exception))
 
+    def test_security_apt_metadata_and_safe_failure_diagnostics(self):
+        from unittest.mock import patch
+        probe = fixture('probe')
+        acceptance = fixture('acceptance')
+        apt = (b'APT::Periodic::Enable "1" APT::Periodic::Update-Package-Lists "1" '
+               b'APT::Periodic::Unattended-Upgrade "1" Automatic-Reboot "true" '
+               b'Automatic-Reboot-WithUsers "true" Automatic-Reboot-Time "03:30" '
+               b'origin=nginx,label=nginx,archive=stable')
+        global_policy = (b' 500 https://nginx.org/packages/ubuntu resolute/nginx amd64 Packages\n'
+                         b'     release o=nginx,a=stable,n=resolute,l=nginx,c=nginx,b=amd64\n')
+        package_policy = b'nginx:\n Candidate: 1.30.8\n 500 https://nginx.org/packages/ubuntu resolute/nginx amd64 Packages\n'
+        def verify(policy, package=package_policy):
+            def command(*args, **kwargs):
+                if args[:3] == ('fail2ban-client', 'get', 'sshd'):
+                    result = {'maxretry': b'5', 'findtime': b'1800', 'bantime': b'604800'}[args[3]]
+                elif args[:2] == ('systemctl', 'is-enabled'):
+                    result = b'enabled'
+                elif args[:2] == ('systemctl', 'show'):
+                    result = b'loaded'
+                elif args == ('fail2ban-client', '-d'):
+                    result = b'nftables-multiport 2222'
+                elif args == ('apt-config', 'dump'):
+                    result = apt
+                elif args[:2] == ('apt-config', 'shell'):
+                    result = b"ENABLE='1'\nUPDATE='1'\nUPGRADE='1'\nREBOOT='true'\nUSERS='true'\nTIME='03:30'\n"
+                elif args == ('apt-cache', 'policy'):
+                    result = policy
+                elif args == ('apt-cache', 'policy', 'nginx'):
+                    result = package
+                else:
+                    result = b''
+                return subprocess.CompletedProcess(args, 0, result)
+            with patch.object(probe, 'run', side_effect=command), \
+                 patch.object(probe.Path, 'read_text', side_effect=RuntimeError('past metadata')):
+                probe.verify_security(True)
+        with self.assertRaisesRegex(RuntimeError, 'past metadata'):
+            verify(global_policy)
+        with self.assertRaises(probe.ProbeFailure) as failure:
+            verify(global_policy.replace(b'o=nginx', b'o=other'))
+        self.assertIn('o=nginx', failure.exception.scenario)
+        with self.assertRaises(probe.ProbeFailure) as failure:
+            verify(global_policy.replace(b'n=resolute', b'n=other'))
+        self.assertIn('codename', failure.exception.scenario)
+        with self.assertRaises(probe.ProbeFailure) as failure:
+            verify(global_policy, b'nginx: no nginx.org source')
+        self.assertIn('package source', failure.exception.scenario)
+        private = b'secret-token\nLITE probe failure: scenario=APT missing o=nginx line=549 exit=1\n'
+        install_output = b'Security APT: FAILED: secret-token\n'
+        summary = acceptance.installer_failure(install_output)
+        self.assertIn('APT=FAILED', summary)
+        self.assertNotIn('secret-token', summary)
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(acceptance, 'WORK', Path(tmp)), \
+                 patch.object(acceptance, 'ssh', return_value=subprocess.CompletedProcess([], 1, b'', private)):
+                with self.assertRaises(RuntimeError) as reported:
+                    acceptance.require('private', 'security', security_output=install_output)
+                self.assertIn('o=nginx', str(reported.exception))
+                self.assertIn('APT=FAILED', str(reported.exception))
+                self.assertNotIn('secret-token', str(reported.exception))
+
+    def test_security_apt_values_use_effective_case_insensitive_keys(self):
+        import os
+        from unittest.mock import patch
+        probe = fixture('probe')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            parts = root / 'parts'
+            parts.mkdir()
+            (parts / '10-earlier').write_text('APT::Periodic::enable "0";\n')
+            (parts / '99-lite').write_text('''APT::Periodic::Enable "1";
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+Unattended-Upgrade::Automatic-Reboot "true";
+Unattended-Upgrade::Automatic-Reboot-WithUsers "true";
+Unattended-Upgrade::Automatic-Reboot-Time "03:30";
+Unattended-Upgrade::Origins-Pattern { "origin=nginx,label=nginx,archive=stable"; };
+''')
+            master = root / 'apt.conf'
+            master.write_text(f'Dir::Etc::main "/dev/null";\nDir::Etc::parts "{parts}";\n')
+            env = {**os.environ, 'APT_CONFIG': str(master)}
+            def command(*args, **kwargs):
+                if args[:1] == ('apt-config',):
+                    return subprocess.run(args, env=env, capture_output=True, check=True)
+                if args == ('apt-cache', 'policy'):
+                    raise RuntimeError('past effective settings')
+                if args[:3] == ('fail2ban-client', 'get', 'sshd'):
+                    data = {'maxretry': b'5', 'findtime': b'1800', 'bantime': b'604800'}[args[3]]
+                elif args[:2] == ('systemctl', 'is-enabled'):
+                    data = b'enabled'
+                elif args[:2] == ('systemctl', 'show'):
+                    data = b'loaded'
+                elif args == ('fail2ban-client', '-d'):
+                    data = b'nftables-multiport 2222'
+                else:
+                    data = b''
+                return subprocess.CompletedProcess(args, 0, data)
+            with patch.object(probe, 'run', side_effect=command):
+                with self.assertRaisesRegex(RuntimeError, 'past effective settings'):
+                    probe.verify_security(True)
+                settings = parts / '99-lite'
+                settings.write_text(settings.read_text().replace('APT::Periodic::Enable "1";', 'APT::Periodic::Enable "0";'))
+                with self.assertRaisesRegex(probe.ProbeFailure, 'APT::Periodic::Enable 1'):
+                    probe.verify_security(True)
+
+    def test_dot_fixture_order_has_no_sysinit_cycle(self):
+        import os
+        script = (Path(__file__).parent / 'fresh/run.sh').read_text()
+        unit = script.split('cat > "$root/etc/systemd/system/lite-dot-fixture.service" <<\'UNIT\'\n', 1)[1].split('\nUNIT\n', 1)[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / 'lite-dot-fixture.service').write_text(unit + '\n')
+            env = {**os.environ, 'SYSTEMD_UNIT_PATH': tmp + ':/usr/lib/systemd/system'}
+            result = subprocess.run(['systemd-analyze', 'verify', 'lite-dot-fixture.service',
+                                     'systemd-resolved.service', 'sysinit.target'],
+                                    capture_output=True, text=True, env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_fresh_guest_removes_docker_periodic_override(self):
+        import os
+        script = (Path(__file__).parent / 'fresh/run.sh').read_text()
+        self.assertIn('etc/apt/apt.conf.d/docker-disable-periodic-update', script)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            parts = root / 'parts'
+            parts.mkdir()
+            (parts / '99zz-xray-auto-lite').write_text('APT::Periodic::Enable "1";\n')
+            docker_override = parts / 'docker-disable-periodic-update'
+            docker_override.write_text('APT::Periodic::Enable "0";\n')
+            master = root / 'apt.conf'
+            master.write_text(f'Dir::Etc::main "/dev/null";\nDir::Etc::parts "{parts}";\n')
+            env = {**os.environ, 'APT_CONFIG': str(master)}
+            def value():
+                return subprocess.check_output(['apt-config', 'shell', 'ENABLE', 'APT::Periodic::Enable'], env=env)
+            self.assertEqual(value().strip(), b"ENABLE='0'")
+            docker_override.unlink()
+            self.assertEqual(value().strip(), b"ENABLE='1'")
+
+    def test_boot_timeout_reports_only_safe_ordering_cycle_evidence(self):
+        from unittest.mock import patch
+        acceptance = fixture('acceptance')
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'initial boot.serial.private.log'
+            path.write_bytes(b'secret-token\nFound ordering cycle lite-dot-fixture.service systemd-resolved.service\n')
+            with patch.object(acceptance, 'WORK', Path(tmp)), \
+                 patch.object(acceptance.time, 'monotonic', side_effect=[0, 181]):
+                with self.assertRaises(RuntimeError) as failure:
+                    acceptance.wait_ssh(None, 'initial boot')
+            self.assertIn('ordering cycle', str(failure.exception))
+            self.assertNotIn('secret-token', str(failure.exception))
+
     def test_reboot_rechecks_saved_subscription_bytes(self):
         import base64
         import json
@@ -323,3 +481,14 @@ print('followup received')
                         self.assertEqual(response[-4:], socket.inet_aton('127.0.0.1'))
                         raise RuntimeError('fixture failure')
             self.assertEqual(resolver.read_text(), 'nameserver 192.0.2.1\n')
+            target = Path(tmp) / 'stub'
+            target.write_text('nameserver 127.0.0.53\n')
+            resolver.unlink()
+            resolver.symlink_to(target)
+            with patch.dict(sys.modules, {'fixtures': dns}):
+                with probe.mihomo_dns(resolver, ('127.0.0.1', 0)):
+                    self.assertFalse(resolver.is_symlink())
+                    self.assertEqual(target.read_text(), 'nameserver 127.0.0.53\n')
+            self.assertTrue(resolver.is_symlink())
+            self.assertEqual(resolver.readlink(), target)
+            self.assertEqual(target.read_text(), 'nameserver 127.0.0.53\n')

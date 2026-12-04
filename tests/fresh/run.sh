@@ -7,13 +7,19 @@ started=$SECONDS
 
 [[ -r /dev/kvm && -w /dev/kvm ]] || { echo 'KVM device unavailable or inaccessible'; exit 1; }
 distro=$1 profile=$2 mode=${3:-compatibility}
-workspace=$(git rev-parse --show-toplevel)
-sha=$(git rev-parse HEAD)
+if [[ -n ${LITE_LOCAL_SOURCE_DIR:-} ]]; then
+    workspace=/workspace
+    sha=$(<"$LITE_LOCAL_SOURCE_DIR/sha")
+else
+    workspace=$(git rev-parse --show-toplevel)
+    sha=$(git rev-parse HEAD)
+fi
+if (( EUID == 0 )); then sudo() { "$@"; }; fi
 work=$(mktemp -d)
 container=
-pebble_pid= dns_pid=
+pebble_pid= dns_pid= dot_pid=
 cleanup() {
-    for pid in "$pebble_pid" "$dns_pid"; do
+    for pid in "$pebble_pid" "$dns_pid" "$dot_pid"; do
         if [[ -n $pid ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
     done
     if [[ -n $container ]]; then docker rm -f "$container" >/dev/null 2>&1 || true; fi
@@ -42,12 +48,22 @@ ssh-keygen -q -t ed25519 -N '' -f "$work/ssh"
 mkdir "$work/pebble"
 openssl req -x509 -newkey rsa:2048 -nodes -days 2 -keyout "$work/pebble/acme.key" \
     -out "$work/pebble/acme.crt" -subj /CN=10.0.2.2 -addext 'subjectAltName=IP:10.0.2.2' >/dev/null 2>&1
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -keyout "$work/dot.key" \
+    -out "$work/dot.crt" -subj /CN=one.one.one.one \
+    -addext 'subjectAltName=DNS:one.one.one.one,DNS:dns.google' \
+    -addext 'basicConstraints=critical,CA:TRUE' >/dev/null 2>&1
+python3 tests/fresh/fixtures.py --tls "$work/dot.crt" "$work/dot.key" > "$work/dot.private.log" 2>&1 &
+dot_pid=$!
 pebble_dir=$work/pebble
 pebble_version=v2.10.1
 pebble_sha=4f2fcb5bca8c85c9cf73ad140fccfc0d2be40bd81ab99879c79b7b8a0b4f70ed
-curl -q -fsSL --retry 3 --connect-timeout 15 --max-time 180 \
-    "https://github.com/letsencrypt/pebble/releases/download/$pebble_version/pebble-linux-amd64.tar.gz" \
-    -o "$pebble_dir/archive"
+if [[ -n ${LITE_FIXTURE_CACHE:-} && -s $LITE_FIXTURE_CACHE/pebble.tar.gz ]]; then
+    cp "$LITE_FIXTURE_CACHE/pebble.tar.gz" "$pebble_dir/archive"
+else
+    curl -q -fsSL --retry 3 --connect-timeout 15 --max-time 180 \
+        "https://github.com/letsencrypt/pebble/releases/download/$pebble_version/pebble-linux-amd64.tar.gz" \
+        -o "$pebble_dir/archive"
+fi
 printf '%s  %s\n' "$pebble_sha" "$pebble_dir/archive" | sha256sum --check
 tar -xOf "$pebble_dir/archive" pebble-linux-amd64/linux/amd64/pebble > "$pebble_dir/pebble"
 chmod 0700 "$pebble_dir/pebble"
@@ -70,25 +86,51 @@ for port in 14000 15000; do
 done
 kill -0 "$dns_pid"
 kill -0 "$pebble_pid"
+kill -0 "$dot_pid"
 if [[ $profile == both ]]; then
-    curl -q -fsSL --connect-timeout 15 --max-time 180 \
-        'https://github.com/MetaCubeX/mihomo/releases/download/v1.19.34/mihomo-linux-amd64-compatible-v1.19.34.gz' \
-        -o "$work/mihomo.gz"
+    if [[ -n ${LITE_FIXTURE_CACHE:-} && -s $LITE_FIXTURE_CACHE/mihomo.gz ]]; then
+        cp "$LITE_FIXTURE_CACHE/mihomo.gz" "$work/mihomo.gz"
+    else
+        curl -q -fsSL --connect-timeout 15 --max-time 180 \
+            'https://github.com/MetaCubeX/mihomo/releases/download/v1.19.34/mihomo-linux-amd64-compatible-v1.19.34.gz' \
+            -o "$work/mihomo.gz"
+    fi
     printf '%s  %s\n' '2763f5b414527f7baf6dc57e3f82f3ab561eedf34bfd7c2f2cde1f7e592efe06' "$work/mihomo.gz" | sha256sum --check
     gzip -dc "$work/mihomo.gz" > "$work/mihomo"
     chmod 0700 "$work/mihomo"
 fi
 
-sudo bash -s -- "$work" "$workspace" "$version" <<'ROOT'
+sudo bash -s -- "$work" "$workspace" "$version" "${LITE_LOCAL_SOURCE_DIR:-}" "$sha" <<'ROOT'
 set -euo pipefail
-work=$1 workspace=$2 version=$3
+work=$1 workspace=$2 version=$3 local_source=$4 sha=$5
 root=$work/root
-rm -f "$root"/{.dockerenv,usr/sbin/policy-rc.d,etc/apt/apt.conf.d/docker-clean}
+rm -f "$root"/{.dockerenv,usr/sbin/policy-rc.d,etc/apt/apt.conf.d/docker-clean,etc/apt/apt.conf.d/docker-disable-periodic-update}
 mkdir -p "$root"/{root/lite,etc/systemd/network,etc/systemd/system/multi-user.target.wants,etc/letsencrypt,etc/ssh/sshd_config.d,usr/lib/modules,usr/local/share/ca-certificates}
 cp -a "/lib/modules/$version" "$root/usr/lib/modules/"
 cp "$workspace/xray-latest.sh" "$workspace/tests/fresh/probe.py" "$workspace/tests/fresh/fixtures.py" "$work/issuer.crt" "$root/root/lite/"
 cp "$work/pebble/acme.crt" "$root/usr/local/share/ca-certificates/lite-acme.crt"
 cp "$work/issuer.crt" "$root/usr/local/share/ca-certificates/lite-issuer.crt"
+cp "$work/dot.crt" "$root/usr/local/share/ca-certificates/lite-dot.crt"
+if [[ -n $local_source ]]; then
+    cp "$local_source/source.tar.gz" "$root/root/lite/source.tar.gz"
+    printf '%s\n' "$sha" > "$root/root/lite/source.sha"
+    cat > "$root/usr/local/bin/curl" <<'LOCAL_CURL'
+#!/bin/sh
+sha=$(cat /root/lite/source.sha)
+url= output= previous=
+for arg do
+    if [ "$previous" = -o ]; then output=$arg; fi
+    case $arg in https://codeload.github.com/xPROMSx/Xray-Auto-Lite/tar.gz/*) url=$arg ;; esac
+    previous=$arg
+done
+if [ "$url" = "https://codeload.github.com/xPROMSx/Xray-Auto-Lite/tar.gz/$sha" ] && [ -n "$output" ]; then
+    cp /root/lite/source.tar.gz "$output"
+else
+    exec /usr/bin/curl "$@"
+fi
+LOCAL_CURL
+    chmod 0755 "$root/usr/local/bin/curl"
+fi
 if [[ -f $work/mihomo ]]; then cp "$work/mihomo" "$root/root/lite/mihomo"; fi
 install -d -m 0700 "$root/root/.ssh"
 install -m 0600 "$work/ssh.pub" "$root/root/.ssh/authorized_keys"
@@ -104,6 +146,19 @@ printf '[Match]\nName=eth0\n[Network]\nDHCP=no\nAddress=10.0.2.15/24\nGateway=10
 for unit in systemd-networkd ssh; do
     ln -sf "/usr/lib/systemd/system/$unit.service" "$root/etc/systemd/system/multi-user.target.wants/$unit.service"
 done
+cat > "$root/etc/systemd/system/lite-dot-fixture.service" <<'UNIT'
+[Unit]
+Description=Route test DoT connections to the runner fixture
+DefaultDependencies=no
+Before=systemd-resolved.service
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'for ip in 1.1.1.1 1.0.0.1 8.8.8.8 8.8.4.4; do iptables -t nat -A OUTPUT -p tcp -d "$ip" --dport 853 -j DNAT --to-destination 10.0.2.2:1853; done'
+RemainAfterExit=yes
+[Install]
+WantedBy=multi-user.target
+UNIT
+ln -sf /etc/systemd/system/lite-dot-fixture.service "$root/etc/systemd/system/multi-user.target.wants/lite-dot-fixture.service"
 ssh-keygen -A -f "$root" >/dev/null
 truncate -s 8G "$work/disk.raw"
 mkfs.ext4 -q -F -d "$root" "$work/disk.raw"

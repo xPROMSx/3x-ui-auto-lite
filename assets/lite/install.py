@@ -47,6 +47,31 @@ def download(url, path):
         '-o', path, url, label=f'Download {url}')
 
 
+def download_geodata(destination):
+    release = destination / 'geodata-release.json'
+    download('https://api.github.com/repos/Loyalsoldier/v2ray-rules-dat/releases/latest', release)
+    metadata = json.loads(release.read_text())
+    tag = metadata.get('tag_name') if isinstance(metadata, dict) else None
+    if not isinstance(tag, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', tag):
+        raise ValueError(f'Geodata release: invalid tag {tag!r}')
+    base = f'https://github.com/Loyalsoldier/v2ray-rules-dat/releases/download/{tag}'
+    for name in ('geoip.dat', 'geosite.dat'):
+        data, checksum = destination / name, destination / (name + '.sha256sum')
+        download(f'{base}/{name}', data)
+        download(f'{base}/{name}.sha256sum', checksum)
+        fields = checksum.read_text().split()
+        expected = fields[0] if fields else ''
+        with data.open('rb') as stream:
+            actual = hashlib.file_digest(stream, 'sha256').hexdigest()
+        if not re.fullmatch(r'[0-9a-fA-F]{64}', expected) or actual != expected.lower():
+            raise RuntimeError(f'Geodata {tag} {name}: SHA256 mismatch')
+        data.chmod(0o644)
+        checksum.unlink()
+    release.unlink()
+    print(f'LITE geodata: Loyalsoldier {tag} (SHA256 verified)', flush=True)
+    return tag
+
+
 def extract_xray(archive, destination):
     with archive.open('rb') as stream:
         digest = hashlib.file_digest(stream, 'sha256').hexdigest()
@@ -303,7 +328,7 @@ WantedBy=multi-user.target
     systemctl('daemon-reload')
 
 
-def install(source, sha, domains, language, stage):
+def install(source, sha, domains, language, stage, security=False):
     print('LITE phase: Xray archive', flush=True)
     artifact = stage / ARCHIVE
     download(f'https://github.com/XTLS/Xray-core/releases/download/{VERSION}/{ARCHIVE}', artifact)
@@ -311,6 +336,7 @@ def install(source, sha, domains, language, stage):
     payload.mkdir()
     extract_xray(artifact, payload)
     state = new_state(sha, domains, payload / 'xray')
+    state['geodata_release'] = download_geodata(payload)
 
     tools = source / 'assets/cover-sites/tools'
     sys.path.insert(0, str(tools))
@@ -394,7 +420,7 @@ def install(source, sha, domains, language, stage):
         STATE.mkdir(mode=0o700, exist_ok=True)
         STATE.chmod(0o700)
         write(STATE / 'state.json', state_file.read_text(), 0o600)
-        for module in ('config.py', 'connections.py', 'runtime.py', 'clients.py'):
+        for module in ('config.py', 'connections.py', 'runtime.py', 'clients.py', 'security.py'):
             write(LIB / module, (source / 'assets/lite' / module).read_text())
         initialize_subscriptions(state, grp.getgrnam(nginx_group).gr_gid)
         write(MANAGER, (source / 'xray-latest.sh').read_text(), 0o755)
@@ -409,16 +435,26 @@ esac
 """, 0o755)
         systemctl('enable', 'nginx.service')
         systemctl('enable', '--now', 'certbot.timer')
+    security_ok = True
+    if security:
+        from security import configure
+        security_ok = configure(apt, ssh_ports, language)
+    else:
+        print('Дополнительная безопасность не включена.' if language == 'ru' else
+              'Enhanced Security was not selected.', flush=True)
     default = state['clients'][0]
     print('\n'.join(links(state, default)))
     for name, url in subscription_urls(state, default).items():
         print(f'{name}: {url}')
+    if not security_ok:
+        raise RuntimeError('Enhanced Security: one or more components failed; the proxy remains installed')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('sha')
     parser.add_argument('language', choices=('en', 'ru'))
+    parser.add_argument('--security', choices=('yes', 'no'), required=True)
     parser.add_argument('--reality')
     parser.add_argument('--xhttp')
     args = parser.parse_args()
@@ -427,7 +463,8 @@ def main():
         parser.error('expected distinct, valid hostnames for the selected transports')
     try:
         with tempfile.TemporaryDirectory(prefix='xray-lite-') as directory:
-            install(Path(__file__).resolve().parents[2], args.sha, domains, args.language, Path(directory))
+            install(Path(__file__).resolve().parents[2], args.sha, domains, args.language, Path(directory),
+                    security=args.security == 'yes')
     except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as error:
         frame = next(frame for frame in reversed(traceback.extract_tb(error.__traceback__))
                      if Path(frame.filename).parent == Path(__file__).parent)

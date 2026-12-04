@@ -10,9 +10,9 @@ Use repository-local Git identity xPROMSx <102687702+xPROMSx@users.noreply.githu
 
 ## Tests
 
-LITE CI runs on Draft PRs to main, pushes to main and manual dispatch with read-only permissions. Foundation validates commit identity, shell and workflow syntax, test completeness, common cover content and nonroot tests. The six Covers jobs each render and verify 432 combinations. The three Fresh jobs perform one installation each using KVM guests, real systemd and UFW, and Pebble HTTP-01. The mapping is Ubuntu 24.04 / REALITY, Ubuntu 26.04 / both, and Debian 13 / XHTTP. The VM harness requires hosted KVM and has no TCG fallback. Fresh verifies the pinned Pebble archive before starting the ACME and DNS fixtures. It uses the emitted client links via SSH stdin. CI reports the phase, component and exit status on failure where available. Raw guest logs, credentials and certificate keys stay in the temporary working directory and are not uploaded.
+LITE CI runs on Draft PRs to main, pushes to main and manual dispatch with read-only permissions. Foundation validates commit identity, shell and workflow syntax, test completeness, common cover content and nonroot tests. The six Covers jobs each render and verify 432 combinations. The three Fresh jobs perform one installation each using KVM guests, real systemd and UFW, and Pebble HTTP-01. The mapping is Ubuntu 24.04 / REALITY, Ubuntu 26.04 / both, and Debian 13 / XHTTP. The VM harness requires KVM and has no TCG fallback. Fresh verifies the pinned Pebble archive before starting the ACME and DNS fixtures. It uses the emitted client links via SSH stdin. CI reports the phase, component and exit status on failure where available. Raw guest logs, credentials and certificate keys stay in the temporary working directory and are not uploaded.
 
-On a development machine, run only safe tests (not an installer):
+On a development machine, run these safe checks without executing the installer directly on the host:
 
 ```bash
 mapfile -d '' -t scripts < <(git ls-files -z -- '*.sh')
@@ -24,7 +24,15 @@ python3 tests/run_ci.py --suite covers
 git diff --check
 ```
 
-Use the canonical runner, not unittest discover. Register each active TestCase in exactly one suite. Targeted tests: python3 tests/run_ci.py --suite nonroot --test test_foundation.Foundation. Use `--suite covers --test test_cover_sites.CoverVariants.test_a1` for one cover shard. The Fresh workflow invokes `bash tests/fresh/run.sh <image> <profile>` on hosted runners only.
+Use the canonical runner, not unittest discover. Register each active TestCase in exactly one suite. Targeted tests: python3 tests/run_ci.py --suite nonroot --test test_foundation.Foundation. Use `--suite covers --test test_cover_sites.CoverVariants.test_a1` for one cover shard. Hosted CI invokes `bash tests/fresh/run.sh <image> <profile>`.
+
+For local Fresh on DPHOME, use the prepared `xui-systemd-tools:latest` Docker image and a readable and writable `/dev/kvm`. If the Codex sandbox hides KVM, request permission for this isolated test; do not change its security settings. Commit the candidate first: the runner requires a clean worktree and packages exactly HEAD with `git archive`. A guest-only curl shim supplies that archive for the matching GitHub source URL; the production installer and hosted CI retain their normal download path. The installer runs inside the disposable VM, not on WSL. The existing rootfs and verified Pebble/Mihomo fixtures are cached under `~/.cache/3x-ui-auto-nginx`; runs use fixed ports and must be sequential.
+
+```bash
+time bash tests/fresh/run-local.sh ubuntu:26.04 both compatibility
+time bash tests/fresh/run-local.sh ubuntu:24.04 reality compatibility
+time bash tests/fresh/run-local.sh debian:13 xhttp clean
+```
 
 For bugs: reproduce RED, minimal fix, same test GREEN, then applicable suite. Do not weaken assertions or skip tests to obtain green. CI at final HEAD and the agreed acceptance level are required before merge. Report PASS / FAIL / IN PROGRESS / NOT RUN / BLOCKED accurately.
 

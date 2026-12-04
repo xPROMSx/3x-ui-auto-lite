@@ -11,6 +11,106 @@ import runtime as lite_runtime
 
 
 class InstallFailures(unittest.TestCase):
+    def test_security_choice_keeps_base_firewall_and_only_runs_security_when_selected(self):
+        from contextlib import ExitStack, nullcontext
+        from types import ModuleType, SimpleNamespace
+        import security
+
+        source = Path(install.__file__).resolve().parents[2]
+        for selected, security_ok in ((False, True), (True, True), (True, False)):
+            with self.subTest(selected=selected, security_ok=security_ok), tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+                root = Path(tmp)
+                stage = root / 'stage'
+                stage.mkdir()
+                nginx = root / 'nginx'
+                nginx.mkdir()
+                main = nginx / 'nginx.conf'
+                main.write_text('user nginx;\n')
+                values = {'NGINX': nginx, 'NGINX_MAIN': main, 'NGINX_HTTP': nginx / 'http',
+                          'NGINX_STREAM': nginx / 'stream', 'STATE': root / 'state',
+                          'RUNTIME': root / 'runtime', 'UNIT': root / 'unit', 'TMPFILES': root / 'tmpfiles',
+                          'LIB': root / 'lib', 'WEB': root / 'web', 'ACME': root / 'acme',
+                          'HOOK': root / 'hook', 'MANAGER': root / 'manager',
+                          'SUBSCRIPTION_ROOT': root / 'subscriptions'}
+                for name, value in values.items():
+                    stack.enter_context(patch.object(install, name, value))
+                for name in ('download', 'extract_xray', 'apt', 'remove_legacy', 'install_nginx', 'check_xray',
+                             'apply_nginx', 'certificate', 'service_files', 'wait_xray', 'systemctl',
+                             'initialize_subscriptions'):
+                    stack.enter_context(patch.object(install, name))
+                stack.enter_context(patch.object(install, 'download_geodata', return_value='release'))
+                stack.enter_context(patch.object(install, 'new_state', return_value={
+                    'clients': [{'uuid': 'client', 'enabled': True}],
+                    'xhttp': {'domain': 'x.example.test', 'path': '/endpoint/'}}))
+                stack.enter_context(patch.object(install, 'legacy_nginx_paths', return_value=set()))
+                stack.enter_context(patch.object(install, 'applying', return_value=nullcontext()))
+                stack.enter_context(patch.object(install, 'active', return_value=False))
+                stack.enter_context(patch.object(install.pwd, 'getpwnam', return_value=SimpleNamespace(pw_gid=123)))
+                stack.enter_context(patch.object(install.grp, 'getgrnam', return_value=SimpleNamespace(gr_gid=123)))
+                stack.enter_context(patch.object(install.os, 'chown'))
+                stack.enter_context(patch.object(install, 'links', return_value=[]))
+                stack.enter_context(patch.object(install, 'subscription_urls', return_value={}))
+                firewall = stack.enter_context(patch.object(install, 'firewall', return_value=True))
+                configure = stack.enter_context(patch.object(security, 'configure', return_value=security_ok))
+                generate, check = ModuleType('generate'), ModuleType('check')
+                generate.CODES = ['A1']
+                generate.selection = lambda *args: []
+                generate.generate = lambda code, destination, indices: destination.mkdir(parents=True)
+                check.check_site = lambda path: ([], None, None)
+                stack.enter_context(patch.dict(sys.modules, {'generate': generate, 'check': check}))
+                if security_ok:
+                    install.install(source, 'a' * 40, {'xhttp': 'x.example.test'}, 'en', stage, security=selected)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, 'proxy remains installed'):
+                        install.install(source, 'a' * 40, {'xhttp': 'x.example.test'}, 'en', stage, security=selected)
+                    self.assertTrue((values['RUNTIME'] / 'config.json').is_file())
+                    self.assertTrue((values['STATE'] / 'state.json').is_file())
+                firewall.assert_called_once()
+                self.assertEqual(configure.call_count, int(selected))
+
+    def test_bad_geodata_stops_before_removing_previous_stack(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp)
+            with patch.object(install, 'download'), patch.object(install, 'extract_xray'), \
+                 patch.object(install, 'new_state', return_value={}), \
+                 patch.object(install, 'download_geodata', side_effect=RuntimeError('geosite.dat SHA256 mismatch')), \
+                 patch.object(install, 'apt') as apt, patch.object(install, 'remove_legacy') as remove:
+                with self.assertRaisesRegex(RuntimeError, 'geosite.dat SHA256 mismatch'):
+                    install.install(stage, 'a' * 40, {'xhttp': 'x.example.test'}, 'en', stage)
+                apt.assert_not_called()
+                remove.assert_not_called()
+
+    def test_geodata_uses_one_release_and_rejects_bad_checksum(self):
+        import hashlib
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp)
+            urls = []
+            def download(url, target):
+                urls.append(url)
+                if url.endswith('/latest'):
+                    target.write_text(json.dumps({'tag_name': '202612032204'}))
+                elif url.endswith('.sha256sum'):
+                    name = target.name.removesuffix('.sha256sum')
+                    digest = hashlib.sha256(name.encode()).hexdigest()
+                    target.write_text(f'{digest}  {name}\n')
+                else:
+                    target.write_bytes(target.name.encode())
+            with patch.object(install, 'download', side_effect=download):
+                self.assertEqual(install.download_geodata(stage), '202612032204')
+            self.assertEqual(len(urls), 5)
+            self.assertTrue(all('/202612032204/' in url for url in urls[1:]))
+            def corrupt(url, target):
+                download(url, target)
+                if target.name == 'geoip.dat':
+                    target.write_bytes(b'corrupt')
+            with patch.object(install, 'download', side_effect=corrupt):
+                with self.assertRaisesRegex(RuntimeError, 'geoip.dat.*SHA256'):
+                    install.download_geodata(stage)
+            with patch.object(install, 'download', side_effect=lambda url, target: target.write_text('{}')):
+                with self.assertRaisesRegex(ValueError, 'release.*tag'):
+                    install.download_geodata(stage)
+
     def test_failed_or_corrupt_xray_download_cannot_reach_apt(self):
         for downloaded in (False, True):
             with self.subTest(downloaded=downloaded), tempfile.TemporaryDirectory() as tmp:
@@ -232,7 +332,7 @@ class InstallFailures(unittest.TestCase):
             main.write_text('user nginx;\n')
             for name, value in {'ACME': webroot, 'NGINX': nginx, 'NGINX_MAIN': main}.items():
                 cleanup.enter_context(patch.object(install, name, value))
-            for name in ('download', 'extract_xray', 'apt', 'remove_legacy', 'install_nginx', 'save_state'):
+            for name in ('download', 'download_geodata', 'extract_xray', 'apt', 'remove_legacy', 'install_nginx', 'save_state'):
                 cleanup.enter_context(patch.object(install, name))
             cleanup.enter_context(patch.object(install, 'firewall', return_value=True))
             cleanup.enter_context(patch.object(install.pwd, 'getpwnam', return_value=SimpleNamespace(pw_gid=123)))
