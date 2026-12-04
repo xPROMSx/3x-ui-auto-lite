@@ -27,7 +27,7 @@ class LiteSecurity(unittest.TestCase):
      origin nginx.org
 '''
         self.assertEqual(security.nginx_origin(policy, 'ubuntu', 'noble'),
-                         'origin=nginx,label=nginx,archive=stable,codename=noble,component=nginx')
+                         'origin=nginx,label=nginx,archive=stable,codename=noble,component=nginx,site=nginx.org')
         with self.assertRaisesRegex(RuntimeError, 'Stable.*metadata'):
             security.nginx_origin(policy.replace('/packages/ubuntu', '/packages/mainline/ubuntu'), 'ubuntu', 'noble')
 
@@ -139,6 +139,8 @@ class LiteSecurity(unittest.TestCase):
                     return 'ext4\n'
                 if args[0] == 'swapon':
                     active['paths'].append(str(swap))
+                if args[0] == 'swapoff':
+                    active['paths'].remove(str(swap))
             with patch.object(security, 'SWAP', swap), patch.object(security, 'FSTAB', fstab), \
                  patch.object(Path, 'read_text', read), patch.object(security, 'run', side_effect=run) as command, \
                  patch.object(security.shutil, 'disk_usage', return_value=SimpleNamespace(free=10**12)):
@@ -146,5 +148,12 @@ class LiteSecurity(unittest.TestCase):
                 command.assert_not_called()
                 active['paths'].clear()
                 self.assertEqual(security.configure_swap(), 'configured')
-            self.assertEqual(fstab.read_text().splitlines(), [f'{swap} none swap sw 0 0'])
-            self.assertEqual(swap.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(fstab.read_text().splitlines(), [f'{swap} none swap sw 0 0'])
+                self.assertEqual(swap.stat().st_mode & 0o777, 0o600)
+                active['paths'].clear()
+                swap.unlink()
+                fstab.write_text(f'{swap} none swap noauto 0 0\n')
+                with self.assertRaisesRegex(RuntimeError, 'fstab.*noauto'):
+                    security.configure_swap()
+                self.assertFalse(swap.exists())
+                self.assertEqual(fstab.read_text(), f'{swap} none swap noauto 0 0\n')

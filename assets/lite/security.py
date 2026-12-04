@@ -91,7 +91,7 @@ def nginx_origin(policy, os_id, codename):
                (('o', 'nginx'), ('l', 'nginx'), ('a', 'stable'), ('n', codename), ('c', 'nginx'))):
             return ','.join(f'{name}={fields[key]}' for name, key in
                             (('origin', 'o'), ('label', 'l'), ('archive', 'a'),
-                             ('codename', 'n'), ('component', 'c')))
+                             ('codename', 'n'), ('component', 'c'))) + ',site=nginx.org'
     raise RuntimeError(f'APT nginx Stable {codename}: signed source metadata not found in apt-cache policy')
 
 
@@ -243,7 +243,13 @@ def configure_swap():
         if str(SWAP) not in active_swaps():
             raise RuntimeError(f'{SWAP} was not activated')
         content = FSTAB.read_text()
-        if not any(line.split()[0] == str(SWAP) for line in content.splitlines() if line.strip() and not line.lstrip().startswith('#')):
+        entries = [line.split() for line in content.splitlines() if line.strip() and
+                   not line.lstrip().startswith('#') and line.split()[0] == str(SWAP)]
+        if entries and (len(entries[0]) < 4 or entries[0][2] != 'swap'):
+            raise RuntimeError(f'{FSTAB}: {SWAP} entry is not a swap entry')
+        if entries and 'noauto' in entries[0][3].split(','):
+            raise RuntimeError(f'{FSTAB}: {SWAP} entry contains noauto')
+        if not entries:
             write(FSTAB, content.rstrip('\n') + '\n/swapfile none swap sw 0 0\n', FSTAB.stat().st_mode & 0o777)
     except Exception as original:
         try:
