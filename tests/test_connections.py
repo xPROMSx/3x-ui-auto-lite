@@ -2,6 +2,7 @@
 import importlib.util
 from pathlib import Path
 import subprocess
+import tempfile
 import sys
 import unittest
 from urllib.parse import parse_qs, urlsplit
@@ -27,8 +28,9 @@ class Connections(unittest.TestCase):
         xhttp = {'domain': 'x.example.org', 'path': '/hello world/'}
         for selected in ({'reality': reality}, {'xhttp': xhttp},
                          {'reality': reality, 'xhttp': xhttp}):
-            state = {'client': {'uuid': client}, **selected}
-            urls = connections.links(state)
+            entry = {'name': 'Тест & one', 'uuid': client, 'enabled': True, 'subscription_token': 'a' * 48}
+            state = {'clients': [entry], **selected}
+            urls = connections.links(state, entry)
             self.assertEqual(len(urls), len(selected))
             for url in urls:
                 parsed = urlsplit(url)
@@ -51,14 +53,15 @@ class Connections(unittest.TestCase):
                     self.assertEqual(params['alpn'], ['h2'])
                     self.assertEqual(params['path'], [xhttp['path']])
                     self.assertIn('%2Fhello+world%2F', parsed.query)
-            self.assertEqual(urls, connections.links(state))
+            self.assertEqual(urls, connections.links(state, entry))
 
 
     def test_fresh_client_uses_the_export_and_changes_only_uuid_for_negative_probe(self):
         client = 'a7d00195-6f9d-4c62-9a7d-f26a50620d47'
-        state = {'client': {'uuid': client},
+        entry = {'name': 'Default', 'uuid': client, 'enabled': True, 'subscription_token': 'a' * 48}
+        state = {'clients': [entry],
                  'xhttp': {'domain': 'xhttp.lite.example', 'path': '/endpoint+literal/'}}
-        uri, = connections.links(state)
+        uri, = connections.links(state, entry)
         probe = fixture('probe')
         exported = probe.outbound(uri, 'xhttp')
         changed = probe.outbound(uri, 'xhttp', wrong_uuid=True)
@@ -85,11 +88,20 @@ class Connections(unittest.TestCase):
         child = r"""
 import select
 import sys
-print('  MAIN MENU', flush=True)
+print('  MAIN MENU\nSelect an option: ', flush=True)
 assert sys.stdin.readline() == 'install\n'
 assert not select.select([sys.stdin], [], [], 0.1)[0], 'followup arrived during installation'
-print('  MAIN MENU', flush=True)
+print('  MAIN MENU\nSelect an option: ', flush=True)
 assert sys.stdin.readline() == '2\n'
+print('CLIENT MANAGEMENT\nSelect an option: ', flush=True)
+assert sys.stdin.readline() == '3\n'
+print('Client number (0: back):', flush=True)
+assert sys.stdin.readline() == '1\n'
+print('QR number (0: back):', flush=True)
+assert sys.stdin.readline() == '0\n'
+print('CLIENT MANAGEMENT\nSelect an option: ', flush=True)
+assert sys.stdin.readline() == '0\n'
+print('  MAIN MENU\nSelect an option: ', flush=True)
 assert sys.stdin.readline() == '0\n'
 print('followup received')
 """
@@ -128,3 +140,186 @@ print('followup received')
             command.assert_called_once_with(
                 ['sudo', '-n', 'setfacl', '-m', f'u:{fresh.os.getuid()}:rw', '/dev/kvm'],
                 capture_output=True, check=True)
+
+    def test_subscription_exports_match_independent_uri_fields(self):
+        import base64
+        import json
+        entry = {'name': 'Клиент / #', 'uuid': 'a7d00195-6f9d-4c62-9a7d-f26a50620d47',
+                 'enabled': True, 'subscription_token': 'a' * 48}
+        reality = {'domain': 'r.example.org', 'public_key': 'public-key', 'private_key': 'private-secret', 'short_id': 'a1b2'}
+        xhttp = {'domain': 'x.example.org', 'path': '/endpoint/'}
+        for roles in ({'reality': reality}, {'xhttp': xhttp}, {'reality': reality, 'xhttp': xhttp}):
+            with self.subTest(roles=list(roles)):
+                state = {'clients': [entry], **roles}
+                payloads = connections.subscription_payloads(state, entry)
+                uris = base64.b64decode(payloads['raw.txt']).decode().splitlines()
+                profiles = json.loads(payloads['xray.json'])
+                self.assertEqual(isinstance(profiles, list), len(roles) == 2)
+                if isinstance(profiles, dict):
+                    profiles = [profiles]
+                nodes = json.loads(payloads['clash.yaml'])['proxies']
+                self.assertEqual(len(uris), len(roles))
+                self.assertEqual(len(profiles), len(uris))
+                self.assertEqual(len(nodes), len(uris))
+                self.assertNotIn('private-secret', str(payloads))
+                for uri, profile, node in zip(uris, profiles, nodes, strict=True):
+                    parsed = urlsplit(uri)
+                    q = parse_qs(parsed.query)
+                    outbound = profile['outbounds'][0]
+                    peer = outbound['settings']['vnext'][0]
+                    self.assertEqual((peer['address'], peer['port'], peer['users'][0]['id']),
+                                     (parsed.hostname, parsed.port, parsed.username))
+                    self.assertEqual((node['server'], node['port'], node['uuid']),
+                                     (parsed.hostname, parsed.port, parsed.username))
+                    self.assertEqual(node['servername'], q['sni'][0])
+                    self.assertEqual(node['client-fingerprint'], q['fp'][0])
+                    if q['security'] == ['reality']:
+                        self.assertEqual(node['reality-opts']['public-key'], q['pbk'][0])
+                        self.assertEqual(node['reality-opts']['short-id'], q['sid'][0])
+                        self.assertTrue(node['reality-opts']['support-x25519mlkem768'])
+                        self.assertEqual(peer['users'][0]['flow'], q['flow'][0])
+                    else:
+                        self.assertEqual(node['xhttp-opts'], {'path': q['path'][0], 'mode': q['mode'][0]})
+                        self.assertEqual(outbound['streamSettings']['xhttpSettings'], node['xhttp-opts'])
+                self.assertTrue(all('x.example.org' in url for url in connections.subscription_urls(state, entry).values()) if 'xhttp' in roles else all('r.example.org' in url for url in connections.subscription_urls(state, entry).values()))
+                entry['enabled'] = False
+                self.assertEqual(connections.subscription_payloads(state, entry), {})
+                self.assertEqual(connections.subscription_urls(state, entry), {})
+                entry['enabled'] = True
+
+    def test_client_names_are_unique_and_qr_uses_stdin(self):
+        import builtins
+        from contextlib import redirect_stdout
+        from io import StringIO
+        import json
+        import tempfile
+        from unittest.mock import patch
+        sys.path.insert(0, str(MODULE.parent))
+        import clients
+        first = clients.new_client('  Имя #  ', [])
+        second = clients.new_client('Second', [first])
+        self.assertEqual(first['name'], 'Имя #')
+        self.assertNotEqual(first['uuid'], second['uuid'])
+        self.assertNotEqual(first['subscription_token'], second['subscription_token'])
+        for name in ('   ', 'x\ny', first['name']):
+            with self.assertRaises(ValueError):
+                clients.new_client(name, [first])
+        state = {'clients': [first], 'xhttp': {'domain': 'x.example.org', 'path': '/endpoint/'}}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            (path / 'state.json').write_text(json.dumps(state))
+            with patch.object(clients, 'STATE', path), patch.object(builtins, 'input', side_effect=['3', '1', '1', '0', '0']), \
+                 patch.object(clients.subprocess, 'run') as command, redirect_stdout(StringIO()):
+                clients.menu('en')
+        args, kwargs = command.call_args
+        self.assertEqual(args[0], ['qrencode', '-t', 'ANSIUTF8', '-o', '-'])
+        self.assertTrue(kwargs['input'].startswith(b'vless://'))
+        self.assertTrue(kwargs['check'])
+
+    def test_subscription_files_revoke_and_restore_without_touching_other_client(self):
+        import tempfile
+        from unittest.mock import patch
+        sys.path.insert(0, str(MODULE.parent))
+        import clients
+        first = clients.new_client('First', [])
+        second = clients.new_client('Second', [first])
+        state = {'clients': [first, second], 'xhttp': {'domain': 'x.example.org', 'path': '/endpoint/'}}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'subscriptions'
+            with patch.object(clients, 'SUBSCRIPTION_ROOT', root), patch.object(clients.os, 'chown') as chown:
+                clients.initialize_subscriptions(state, 123)
+                folder1 = root / first['subscription_token']
+                folder2 = root / second['subscription_token']
+                self.assertEqual(root.stat().st_mode & 0o777, 0o750)
+                self.assertEqual(folder1.stat().st_mode & 0o777, 0o750)
+                self.assertEqual({p.name for p in folder1.iterdir()}, set(connections.SUBSCRIPTION_FILES))
+                self.assertTrue(all(p.stat().st_mode & 0o777 == 0o640 for p in folder1.iterdir()))
+                original = {p.name: (p.read_bytes(), p.stat().st_ino) for p in folder2.iterdir()}
+                first['enabled'] = False
+                clients.write_subscriptions(state, first, 123)
+                self.assertFalse(folder1.exists())
+                first['enabled'] = True
+                clients.write_subscriptions(state, first, 123)
+                self.assertTrue(folder1.exists())
+                self.assertEqual(original, {p.name: (p.read_bytes(), p.stat().st_ino) for p in folder2.iterdir()})
+                self.assertTrue(all(call.args[1:] == (0, 123) for call in chown.call_args_list))
+
+    def test_imported_xhttp_uses_system_ca_only_in_test_copy(self):
+        import copy
+        probe = fixture('probe')
+        xhttp = {'outbounds': [{'streamSettings': {'network': 'xhttp', 'security': 'tls',
+                  'tlsSettings': {'serverName': 'x.example.test', 'fingerprint': 'firefox'}}}]}
+        reality = {'outbounds': [{'streamSettings': {'network': 'tcp', 'security': 'reality',
+                    'realitySettings': {'serverName': 'r.example.test'}}}]}
+        original = copy.deepcopy(xhttp)
+        result = probe.imported_xray_profile(xhttp)
+        self.assertEqual(xhttp, original)
+        self.assertTrue(result['outbounds'][0]['streamSettings']['tlsSettings']['useSystemCA'])
+        self.assertNotIn('allowInsecure', result['outbounds'][0]['streamSettings']['tlsSettings'])
+        self.assertEqual(probe.imported_xray_profile(reality), reality)
+
+    def test_probe_failure_reports_safe_scenario_callsite_and_exit(self):
+        from unittest.mock import patch
+        probe = fixture('probe')
+        with patch.object(probe.subprocess, 'run', return_value=subprocess.CompletedProcess([], 56)):
+            with self.assertRaises(probe.ProbeFailure) as failure:
+                probe.run('secret-token', scenario='imported Xray JSON XHTTP traffic')
+        error = failure.exception
+        self.assertEqual(error.scenario, 'imported Xray JSON XHTTP traffic')
+        self.assertEqual(error.code, 56)
+        self.assertGreater(error.line, 0)
+        self.assertNotIn('secret-token', str(error))
+        self.assertIn(f'probe.py:{error.line}', str(error))
+        session = fixture('acceptance')
+        private = b'secret-token\nLITE probe failure: scenario=imported Xray JSON XHTTP traffic line=321 exit=56\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(session, 'WORK', Path(tmp)), \
+                 patch.object(session, 'ssh', return_value=subprocess.CompletedProcess([], 1, b'', private)):
+                with self.assertRaisesRegex(RuntimeError, r'imported Xray JSON XHTTP traffic at probe.py:321 \(exit 56\)') as reported:
+                    session.require('private', 'transport')
+                self.assertNotIn('secret-token', str(reported.exception))
+
+    def test_reboot_rechecks_saved_subscription_bytes(self):
+        import base64
+        import json
+        import tempfile
+        from unittest.mock import patch
+        probe = fixture('probe')
+        state = {'clients': [{'name': 'Default'}]}
+        payloads = [b'raw', b'json', b'clash']
+        saved = {'state': state, 'uris': ['uri'], 'urls': ['url'],
+                 'payloads': [base64.b64encode(item).decode() for item in payloads]}
+        with tempfile.TemporaryDirectory() as tmp:
+            snapshot = Path(tmp) / 'snapshot'
+            snapshot.write_text(json.dumps(saved))
+            with patch.object(probe, 'subscriptions', return_value=([], {}, payloads)) as retrieve:
+                probe.verify_saved_subscriptions(snapshot, state, ('xhttp',))
+                retrieve.assert_called_once_with(['uri'], ['url'], state, ('xhttp',))
+            with patch.object(probe, 'subscriptions', return_value=([], {}, [b'changed', *payloads[1:]])):
+                with self.assertRaises(AssertionError):
+                    probe.verify_saved_subscriptions(snapshot, state, ('xhttp',))
+
+    def test_guest_mihomo_dns_uses_fixture_and_restores_resolver(self):
+        import socket
+        import struct
+        import tempfile
+        from unittest.mock import patch
+        probe = fixture('probe')
+        dns = fixture('fixtures')
+        question = (b'\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00'
+                    b'\x07reality\x04lite\x07example\x00\x00\x01\x00\x01')
+        with tempfile.TemporaryDirectory() as tmp:
+            resolver = Path(tmp) / 'resolv.conf'
+            resolver.write_text('nameserver 192.0.2.1\n')
+            with patch.dict(sys.modules, {'fixtures': dns}):
+                with self.assertRaisesRegex(RuntimeError, 'fixture failure'):
+                    with probe.mihomo_dns(resolver, ('127.0.0.1', 0)) as address:
+                        self.assertEqual(resolver.read_text(), 'nameserver 127.0.0.1\n')
+                        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                            sock.settimeout(2)
+                            sock.sendto(question, address)
+                            response = sock.recv(512)
+                        self.assertEqual(struct.unpack_from('!H', response, 6)[0], 1)
+                        self.assertEqual(response[-4:], socket.inet_aton('127.0.0.1'))
+                        raise RuntimeError('fixture failure')
+            self.assertEqual(resolver.read_text(), 'nameserver 192.0.2.1\n')

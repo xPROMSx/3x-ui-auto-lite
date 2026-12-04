@@ -96,7 +96,7 @@ class Foundation(unittest.TestCase):
             curl() { bash -c 'IFS= read -r answer && printf "Child consumed menu input\n"; exit 0'; }
             tar() { :; }
             python3() { :; }
-            show_connections() { printf 'Saved connections selected\n'; }
+            client_management() { printf 'Saved connections selected\n'; }
             select_language && manager_menu
         """, ref=SHA, input='1\n1\n2\nxhttp.example.test\n2\n0\n')
         self.assertEqual(result.returncode, 0, result.stderr)

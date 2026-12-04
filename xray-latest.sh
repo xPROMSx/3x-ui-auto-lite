@@ -153,15 +153,14 @@ acquire_stack_lock() {
     fi
 }
 
-show_connections() {
-    local library=/usr/local/lib/xray-auto-lite
+client_management() (
     if [[ ! -r $LITE_STATE_DIR/state.json ]]; then
         ui_text 'No saved connections. Run installation first.\n' 'Нет сохранённых подключений. Сначала выполните установку.\n'
         return 1
     fi
-    python3 -c 'import json,sys; sys.path.insert(0,sys.argv[1]); from connections import links; print("\n".join(links(json.load(open(sys.argv[2])))))' \
-        "$library" "$LITE_STATE_DIR/state.json"
-}
+    acquire_stack_lock || return
+    python3 /usr/local/lib/xray-auto-lite/clients.py "$UI_LANG"
+)
 
 install_stack() (
     local choice role name stage
@@ -210,14 +209,14 @@ manager_menu() {
     local choice
     while true; do
         ui_header "$(ui_text 'MAIN MENU' 'ГЛАВНОЕ МЕНЮ')" 1
-        ui_text '\n  1. Install\n  2. Show connections\n' '\n  1. Установить\n  2. Показать подключения\n'
+        ui_text '\n  1. Install\n  2. Client management\n' '\n  1. Установить\n  2. Управление клиентами\n'
         ui_back "$(ui_text '  0. Exit' '  0. Выход')"
         printf '\n'; ui_prompt
         IFS= read -r choice || return 0
         case "$choice" in
             0) return 0 ;;
             1) install_stack || ui_text 'Installation failed.\n' 'Установка завершилась ошибкой.\n' ;;
-            2) show_connections || : ;;
+            2) client_management || : ;;
             *) ui_text 'Invalid selection.\n' 'Неверный выбор.\n' ;;
         esac
     done
