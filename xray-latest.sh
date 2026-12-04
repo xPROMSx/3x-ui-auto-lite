@@ -160,6 +160,57 @@ client_management() (
     python3 /usr/local/lib/xray-auto-lite/clients.py "$UI_LANG"
 )
 
+telegram_manager_action() (
+    # TWPM owns its lifecycle; do not inherit LITE's operation lock.
+    exec 9>&-
+    local status stage='' launcher=${3:-/usr/local/bin/telegram-web-proxy-manager}
+    if [[ -e $launcher || -L $launcher ]]; then
+        [[ -f $launcher && ! -L $launcher && $(stat -c '%u:%g:%a' -- "$launcher") == 0:0:755 ]] || {
+            msg_err "$(ui_text 'Unsafe Telegram Manager launcher; refusing to continue.' 'Небезопасный launcher Telegram Manager; дальнейшая работа отменена.')"; exit 1;
+        }
+    else
+        local os_release=${1:-/etc/os-release} state_file=${2:-$LITE_STATE_DIR/state.json}
+        local ID='' VERSION_ID='' answer
+        . "$os_release"
+        if [[ $ID != ubuntu || ( $VERSION_ID != 24.04 && $VERSION_ID != 26.04 ) ]]; then
+            msg_err "$(ui_text 'Telegram Web Proxy Manager supports Ubuntu 24.04 and 26.04; Debian 13 is not supported.' 'Telegram Web Proxy Manager поддерживает Ubuntu 24.04 и 26.04; Debian 13 не поддерживается.')"
+            exit 0
+        fi
+        if [[ ! -f $state_file ]] || ! systemctl is-active --quiet xray-auto-lite.service ||
+           ! systemctl is-active --quiet nginx.service || ! nginx -t -q; then
+            msg_err "$(ui_text 'First run option 1 - Install XRAY AUTO LITE and verify its running Nginx stack before installing Telegram Web Proxy Manager.' 'Сначала выполните пункт 1 — Установить XRAY AUTO LITE и проверьте работу его стека Nginx перед установкой Telegram Web Proxy Manager.')"
+            exit 0
+        fi
+        ui_text 'Install Telegram Web Proxy Manager now? [Y/n]: ' 'Установить Telegram Web Proxy Manager сейчас? [Y/n]: '
+        IFS= read -r answer || exit 0
+        [[ -z $answer || $answer == y || $answer == Y ]] || exit 0
+    fi
+    umask 077
+    stage=$(mktemp -d) || exit $?
+    trap 'rm -rf -- "$stage"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
+    status=0
+    curl --proto '=https' --tlsv1.2 -fsS --connect-timeout 10 --max-time 60 \
+        https://raw.githubusercontent.com/xPROMSx/telegram-web-proxy-manager/main/install.sh \
+        -o "$stage/install.sh" || status=$?
+    if (( status )); then
+        msg_err "$(ui_text 'Cannot download Telegram Web Proxy Manager bootstrap from GitHub.' 'Не удалось загрузить bootstrap Telegram Web Proxy Manager с GitHub.')" >&2
+        exit "$status"
+    fi
+    [[ -s $stage/install.sh ]] || {
+        msg_err "$(ui_text 'Telegram Web Proxy Manager bootstrap download is empty.' 'Загружен пустой bootstrap Telegram Web Proxy Manager.')" >&2; exit 1;
+    }
+    if bash "$stage/install.sh"; then status=0; else status=$?; fi
+    if (( status == 0 )); then
+        msg_inf "$(ui_text 'Telegram Web Proxy Manager bootstrap completed.' 'Bootstrap Telegram Web Proxy Manager завершён.')"
+    else
+        msg_err "$(ui_text 'Telegram Web Proxy Manager bootstrap failed (exit %d).' 'Bootstrap Telegram Web Proxy Manager завершился с ошибкой (код %d).' "$status")" >&2
+    fi
+    exit "$status"
+)
+
 install_stack() (
     local choice role name stage security
     local -a roles=() domains=()
@@ -216,7 +267,7 @@ manager_menu() {
     local choice
     while true; do
         ui_header "$(ui_text 'MAIN MENU' 'ГЛАВНОЕ МЕНЮ')" 1
-        ui_text '\n  1. Install\n  2. Client management\n' '\n  1. Установить\n  2. Управление клиентами\n'
+        ui_text '\n  1. Install\n  2. Client management\n  3. Telegram Web Proxy Manager\n' '\n  1. Установить\n  2. Управление клиентами\n  3. Telegram Web Proxy Manager\n'
         ui_back "$(ui_text '  0. Exit' '  0. Выход')"
         printf '\n'; ui_prompt
         IFS= read -r choice || return 0
@@ -224,6 +275,7 @@ manager_menu() {
             0) return 0 ;;
             1) install_stack || ui_text 'Installation failed.\n' 'Установка завершилась ошибкой.\n' ;;
             2) client_management || : ;;
+            3) telegram_manager_action || : ;;
             *) ui_text 'Invalid selection.\n' 'Неверный выбор.\n' ;;
         esac
     done

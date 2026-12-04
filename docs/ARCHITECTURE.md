@@ -26,3 +26,7 @@ APT setup removes persistent and runtime masks from the two standard APT timers 
 LITE configures only nginx.org Stable on a clean installation. Stable and mainline may publish the same Release fields, so the unattended-upgrades origin pattern cannot distinguish a separately configured mainline source with identical metadata; administrator-managed sources remain their responsibility.
 
 Static RAW, Xray JSON and Clash subscriptions are served by Nginx over HTTPS from a root-owned directory readable by its worker group. Client operations validate a staged Xray configuration and roll back the runtime, state and subscriptions on failure; they restart only Xray. QR codes are generated locally. Update, Backup/Restore and profile changes are outside this installer. CI tests the requested transports and shared include contract. Clean-VPS acceptance is separate from CI.
+
+## Telegram Web Proxy Manager
+
+Telegram Web Proxy Manager is an optional, independent companion. Menu option 3 downloads and runs its official `main` bootstrap on every launch; TWPM owns its installation, updates, Telemt lifecycle, certificates and data. A first install requires Ubuntu 24.04 or 26.04, `/etc/xray-auto-lite/state.json`, active `xray-auto-lite.service` and `nginx.service`, and a passing `nginx -t`. Debian 13 is not supported. LITE does not install TWPM automatically or track its resources. Both projects share the existing `stream-sni.d` and `stream-upstreams.d` includes on TCP/443, preserving each other's routes and upstreams.

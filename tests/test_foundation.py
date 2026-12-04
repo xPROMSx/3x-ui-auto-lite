@@ -17,6 +17,18 @@ class Foundation(unittest.TestCase):
             input=input, text=True, capture_output=True, timeout=10,
         )
 
+    def twpm_files(self, folder, os_id='ubuntu'):
+        root = Path(folder)
+        os_release = root / 'os-release'
+        state = root / 'xray-auto-lite/state.json'
+        launcher = root / 'telegram-web-proxy-manager'
+        os_release.write_text(f'ID={os_id}\nVERSION_ID="26.04"\n')
+        state.parent.mkdir(parents=True, exist_ok=True)
+        state.write_text('{}\n')
+        launcher.write_text('#!/bin/sh\n')
+        launcher.chmod(0o755)
+        return os_release, state, launcher
+
     def test_import_has_no_side_effects_and_uses_own_paths(self):
         result = self.shell('printf "%s|%s|%s|%s" "$PROJECT_REF" "$LITE_STATE_DIR" "$LITE_RUN_DIR" "$GITHUB_RAW"')
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -84,9 +96,159 @@ class Foundation(unittest.TestCase):
             self.assertIn('XRAY AUTO LITE (dev)', result.stdout)
             self.assertIn('github.com/xPROMSx/Xray-Auto-Lite', result.stdout)
             self.assertIn(label, result.stdout)
+            self.assertIn('3. Telegram Web Proxy Manager', result.stdout)
+        result = self.shell(
+            'telegram_manager_action() { printf "TWPM selected\\n"; }; '
+            'select_language && manager_menu', input='1\n3\n0\n')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('TWPM selected', result.stdout)
         result = subprocess.run(['bash', str(SCRIPT), '-install', 'y'], capture_output=True, text=True, timeout=5)
         self.assertEqual(result.returncode, 2)
         self.assertIn('Run the manager interactively', result.stderr)
+
+    def test_twpm_first_install_requires_healthy_lite_stack(self):
+        with tempfile.TemporaryDirectory() as folder:
+            os_release, state, launcher = self.twpm_files(folder)
+            state.unlink()
+            launcher.unlink()
+            result = self.shell(
+                'curl() { printf called; return 99; }; '
+                'systemctl() { return 0; }; nginx() { return 0; }; '
+                'telegram_manager_action "$1" "$2" "$3"',
+                str(os_release), str(state), str(launcher))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('First run option 1', result.stdout)
+            self.assertNotIn('called', result.stdout)
+
+    def test_twpm_first_install_checks_both_services_and_nginx_config(self):
+        for failed_check in ('xray', 'nginx-service', 'nginx-test'):
+            with self.subTest(failed_check=failed_check), tempfile.TemporaryDirectory() as folder:
+                os_release, state, launcher = self.twpm_files(folder)
+                launcher.unlink()
+                calls = Path(folder) / 'calls'
+                result = self.shell(r'''
+                    call_log=$4
+                    failed_check=$5
+                    systemctl() {
+                        printf '%s\n' "$*" >> "$call_log"
+                        [[ "$*" != *xray-auto-lite.service* || "$failed_check" != xray ]] || return 1
+                        [[ "$*" != *nginx.service* || "$failed_check" != nginx-service ]] || return 1
+                        return 0
+                    }
+                    nginx() {
+                        printf 'nginx %s\n' "$*" >> "$call_log"
+                        [[ "$failed_check" != nginx-test ]]
+                    }
+                    curl() { printf called; return 99; }
+                    telegram_manager_action "$1" "$2" "$3"
+                ''', str(os_release), str(state), str(launcher), str(calls), failed_check)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('First run option 1', result.stdout)
+                self.assertNotIn('called', result.stdout)
+                logged = calls.read_text()
+                self.assertIn('is-active --quiet xray-auto-lite.service', logged)
+                if failed_check != 'xray':
+                    self.assertIn('is-active --quiet nginx.service', logged)
+                if failed_check == 'nginx-test':
+                    self.assertIn('nginx -t -q', logged)
+
+    def test_twpm_refuses_debian_before_bootstrap_download(self):
+        with tempfile.TemporaryDirectory() as folder:
+            os_release, state, launcher = self.twpm_files(folder, 'debian')
+            launcher.unlink()
+            result = self.shell(
+                'curl() { printf called; return 99; }; '
+                'telegram_manager_action "$1" "$2" "$3"',
+                str(os_release), str(state), str(launcher))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('Debian 13 is not supported', result.stdout)
+            self.assertNotIn('called', result.stdout)
+
+    def test_twpm_cancel_does_not_download_bootstrap(self):
+        with tempfile.TemporaryDirectory() as folder:
+            os_release, state, launcher = self.twpm_files(folder)
+            launcher.unlink()
+            result = self.shell(
+                'systemctl() { return 0; }; nginx() { return 0; }; '
+                'curl() { printf called; return 99; }; '
+                'telegram_manager_action "$1" "$2" "$3"',
+                str(os_release), str(state), str(launcher), input='n\n')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('[Y/n]', result.stdout)
+            self.assertNotIn('called', result.stdout)
+
+    def test_twpm_uses_official_bootstrap_and_releases_lite_lock_fd(self):
+        with tempfile.TemporaryDirectory() as folder:
+            os_release, state, launcher = self.twpm_files(folder)
+            launcher.unlink()
+            result = self.shell(r'''
+                systemctl() { return 0; }
+                nginx() { [[ "$*" == '-t -q' ]]; }
+                stat() { printf '0:0:755'; }
+                expected_launcher=$3
+                curl() {
+                    [[ "$*" == *'https://raw.githubusercontent.com/xPROMSx/telegram-web-proxy-manager/main/install.sh'* &&
+                       "$*" == *'--proto =https'* && "$*" == *'--tlsv1.2'* &&
+                       "$*" == *'--connect-timeout 10'* && "$*" == *'--max-time 60'* ]] || return 91
+                    while (($#)); do
+                        if [[ $1 == -o ]]; then printf fixture > "$2"; return 0; fi
+                        shift
+                    done
+                    return 92
+                }
+                bash() {
+                    [[ -s $1 && $1 != "$expected_launcher" && ! -e /proc/$BASHPID/fd/9 ]] || return 93
+                    printf 'bootstrap received %s\n' "${1##*/}"
+                }
+                exec 9> "$4/lite-lock"
+                telegram_manager_action "$1" "$2" "$3"
+            ''', str(os_release), str(state), str(launcher), folder, input='\n')
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn('bootstrap received install.sh', result.stdout)
+            self.assertIn('bootstrap completed', result.stdout)
+            self.assertNotIn(str(launcher), result.stdout)
+
+    def test_twpm_download_and_bootstrap_failures_keep_status(self):
+        with tempfile.TemporaryDirectory() as folder:
+            os_release, state, launcher = self.twpm_files(folder)
+            failed_download = self.shell(
+                'systemctl() { return 0; }; nginx() { return 0; }; '
+                'stat() { printf 0:0:755; }; curl() { return 22; }; '
+                'telegram_manager_action "$1" "$2" "$3"',
+                str(os_release), str(state), str(launcher), input='\n')
+            self.assertEqual(failed_download.returncode, 22)
+            self.assertIn('Cannot download Telegram Web Proxy Manager bootstrap', failed_download.stderr)
+            failed_bootstrap = self.shell(
+                'systemctl() { return 0; }; nginx() { return 0; }; '
+                'stat() { printf 0:0:755; }; '
+                'curl() { while (($#)); do if [[ $1 == -o ]]; then printf fixture > "$2"; return 0; fi; shift; done; }; '
+                'bash() { return 37; }; '
+                'telegram_manager_action "$1" "$2" "$3"',
+                str(os_release), str(state), str(launcher), input='\n')
+            self.assertEqual(failed_bootstrap.returncode, 37)
+            self.assertIn('bootstrap failed (exit 37)', failed_bootstrap.stderr)
+            empty_download = self.shell(
+                'systemctl() { return 0; }; nginx() { return 0; }; '
+                'stat() { printf 0:0:755; }; curl() { return 0; }; '
+                'telegram_manager_action "$1" "$2" "$3"',
+                str(os_release), str(state), str(launcher), input='\n')
+            self.assertEqual(empty_download.returncode, 1)
+            self.assertIn('bootstrap download is empty', empty_download.stderr)
+
+    def test_twpm_existing_launcher_must_be_owned_regular_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            os_release, state, launcher = self.twpm_files(folder)
+            target = Path(folder) / 'launcher-target'
+            target.write_text('must not run\n')
+            launcher.unlink()
+            launcher.symlink_to(target)
+            result = self.shell(
+                'curl() { printf called; return 99; }; '
+                'telegram_manager_action "$1" "$2" "$3"',
+                str(os_release), str(state), str(launcher))
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn('Unsafe Telegram Manager launcher', result.stdout)
+            self.assertNotIn('called', result.stdout)
 
     def test_install_children_cannot_consume_next_menu_choice(self):
         result = self.shell(r"""
