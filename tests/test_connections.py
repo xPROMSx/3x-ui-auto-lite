@@ -109,6 +109,15 @@ print('followup received')
         self.assertEqual(result.returncode, 0)
         self.assertIn(b'followup received', result.stdout)
 
+    def test_fresh_manager_stops_when_installation_fails(self):
+        session = fixture('acceptance')
+        child = ("import sys, time; sys.stdin.readline(); "
+                 "print('LITE phase: project source\\nInstallation failed.', flush=True); time.sleep(10)")
+        result = session.manager_session([sys.executable, '-c', child], b'install\n', timeout=1)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(session.installer_failure(result.stdout),
+                         'project source: manager did not emit matching installed links')
+
     def test_fresh_timeout_keeps_partial_output_and_reports_only_last_safe_stage(self):
         session = fixture('acceptance')
         child = ("import sys, time; sys.stdin.readline(); "

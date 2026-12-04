@@ -56,6 +56,8 @@ def manager_session(args, initial, timeout):
                     proc.wait(timeout=max(0, deadline - time.monotonic()))
                     return subprocess.CompletedProcess(args, proc.returncode, bytes(output))
                 output.extend(chunk)
+                if followup == 0 and re.search(rb'(?m)^Installation failed\.\r?$', output):
+                    return subprocess.CompletedProcess(args, 1, bytes(output))
                 if followup == 0 and len(MAIN_MENU.findall(output)) >= 2:
                     proc.stdin.write(b'2\n')
                     proc.stdin.flush()
