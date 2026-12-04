@@ -59,13 +59,14 @@ def manager_session(args, initial, timeout):
                     proc.wait(timeout=max(0, deadline - time.monotonic()))
                     return subprocess.CompletedProcess(args, proc.returncode, bytes(output))
                 output.extend(chunk)
+                phase_base = phase_offset
                 for match in re.finditer(rb'(?m)^LITE phase: ([A-Za-z0-9 -]{1,48})\r?$', output[phase_offset:]):
                     now = time.monotonic()
                     if phase_name is not None:
                         print(f'Install {phase_name} duration: {now - phase_started:.1f}s', flush=True)
                     phase_name = match.group(1).decode('ascii')
                     phase_started = now
-                    phase_offset += match.end()
+                    phase_offset = phase_base + match.end()
                 if followup == 0 and re.search(rb'(?m)^Installation failed\.\r?$', output):
                     return subprocess.CompletedProcess(args, 1, bytes(output))
                 if followup == 0 and len(MAIN_MENU.findall(output)) >= 2:
