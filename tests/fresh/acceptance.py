@@ -195,7 +195,7 @@ def require(command, phase, *, security_output=b'', **kwargs):
         where = f' (probe.py:{frames[-1].decode()})' if frames else ''
         raise RuntimeError(f'{phase} failed{where} (exit {result.returncode})')
     print(f'{phase}: PASS', flush=True)
-    for marker in (b'Nginx unattended upgrade: PASS',
+    for marker in (b'APT mixed masks and rollback: PASS', b'Nginx unattended upgrade: PASS',
                    b'Nginx unattended upgrade: BLOCKED (no previous compatible Stable package)'):
         if marker in result.stdout:
             print(marker.decode('ascii'), flush=True)

@@ -15,7 +15,7 @@ class LiteSecurity(unittest.TestCase):
         import shutil
         timers = ('apt-daily.timer', 'apt-daily-upgrade.timer')
         workers = ('apt-daily.service', 'apt-daily-upgrade.service', 'unattended-upgrades.service')
-        for fault in ('unmask', 'verify'):
+        for fault in ('unmask', 'verify', 'file'):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 policy, pin = root / 'policy', root / 'pin'
@@ -50,6 +50,8 @@ class LiteSecurity(unittest.TestCase):
                         running[unit] = action == 'start'
                 def command(*args, **kwargs):
                     if args[0] == 'cp':
+                        if fault == 'file' and args[-1] == policy:
+                            raise RuntimeError('file restore failure')
                         shutil.copy2(args[-2], args[-1], follow_symlinks=False)
                         return None
                     elif args == ('apt-cache', 'policy'):
@@ -81,8 +83,12 @@ class LiteSecurity(unittest.TestCase):
                      patch.object(security, 'systemctl', side_effect=ctl), patch.object(security, 'run', side_effect=command):
                     with self.assertRaisesRegex(RuntimeError, 'failure') as failure:
                         security.configure_apt(lambda *args: None)
-                    self.assertNotIn('rollback failed', str(failure.exception))
-                self.assertEqual(policy.read_text(), 'previous policy')
+                    if fault == 'file':
+                        self.assertIn('rollback failed', str(failure.exception))
+                    else:
+                        self.assertNotIn('rollback failed', str(failure.exception))
+                if fault != 'file':
+                    self.assertEqual(policy.read_text(), 'previous policy')
                 self.assertEqual(pin.read_text(), 'previous pin')
                 self.assertEqual(masks[timers[0]], {'masked', 'masked-runtime'})
                 self.assertEqual(masks[workers[0]], {'masked-runtime'})
