@@ -74,6 +74,19 @@ class Connections(unittest.TestCase):
         identity['id'] = client
         self.assertEqual(exported, changed)
 
+    def test_fresh_both_boots_disable_resume_device_wait(self):
+        from unittest.mock import patch
+        fresh = fixture('acceptance')
+        with tempfile.TemporaryDirectory() as folder, \
+             patch.object(fresh, 'WORK', Path(folder)), \
+             patch.object(fresh, 'require_kvm_access'), \
+             patch.object(fresh.subprocess, 'Popen') as launch:
+            for phase in ('initial boot', 'cold boot'):
+                fresh.boot(phase)
+                args = launch.call_args.args[0]
+                self.assertIn('noresume', args[args.index('-append') + 1].split())
+                self.assertIn('-no-reboot', args)
+
     def test_fresh_failure_output_keeps_only_safe_component_and_exit(self):
         failure = fixture('acceptance').installer_failure
         payload = (b'vless://test-uuid@example.test/?path=%2Fsecret\n'

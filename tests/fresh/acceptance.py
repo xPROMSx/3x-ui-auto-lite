@@ -41,6 +41,9 @@ def duration(phase):
 def manager_session(args, initial, timeout):
     output = bytearray()
     followup = 0
+    phase_name = None
+    phase_started = time.monotonic()
+    phase_offset = 0
     deadline = time.monotonic() + timeout
     with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT) as proc, DefaultSelector() as reader:
@@ -56,6 +59,14 @@ def manager_session(args, initial, timeout):
                     proc.wait(timeout=max(0, deadline - time.monotonic()))
                     return subprocess.CompletedProcess(args, proc.returncode, bytes(output))
                 output.extend(chunk)
+                phase_base = phase_offset
+                for match in re.finditer(rb'(?m)^LITE phase: ([A-Za-z0-9 -]{1,48})\r?$', output[phase_offset:]):
+                    now = time.monotonic()
+                    if phase_name is not None:
+                        print(f'Install {phase_name} duration: {now - phase_started:.1f}s', flush=True)
+                    phase_name = match.group(1).decode('ascii')
+                    phase_started = now
+                    phase_offset = phase_base + match.end()
                 if followup == 0 and re.search(rb'(?m)^Installation failed\.\r?$', output):
                     return subprocess.CompletedProcess(args, 1, bytes(output))
                 if followup == 0 and len(MAIN_MENU.findall(output)) >= 2:
@@ -138,16 +149,18 @@ def require_kvm_access():
 
 def boot(phase):
     require_kvm_access()
+    memory = int(os.environ.get('LITE_VM_RAM_MIB', '3072'))
+    cpus = int(os.environ.get('LITE_VM_CPUS', '2'))
     with (WORK / f'{phase}.serial.private.log').open('wb') as serial, \
          (WORK / f'{phase}.qemu.private.log').open('wb') as stderr:
         return subprocess.Popen(['qemu-system-x86_64', '-accel', 'kvm', '-cpu', 'host',
-                                 '-m', '3072', '-smp', '2', '-nodefaults', '-no-reboot',
+                                 '-m', str(memory), '-smp', str(cpus), '-nodefaults', '-no-reboot',
                                  '-display', 'none', '-serial', 'stdio', '-monitor', 'none',
                                  '-drive', f'file={WORK / "disk.raw"},format=raw,if=virtio',
                                  '-netdev', 'user,id=n0,hostfwd=tcp:127.0.0.1:22220-:2222,hostfwd=tcp:127.0.0.1:18080-:80',
                                  '-device', 'virtio-net-pci,netdev=n0',
                                  '-kernel', str(WORK / 'kernel'), '-initrd', str(WORK / 'initrd'),
-                                 '-append', 'root=/dev/vda rw rootfstype=ext4 console=ttyS0 net.ifnames=0'],
+                                 '-append', 'root=/dev/vda rw rootfstype=ext4 console=ttyS0 net.ifnames=0 noresume'],
                                 stdout=serial, stderr=stderr)
 
 
@@ -199,6 +212,8 @@ def require(command, phase, *, security_output=b'', **kwargs):
                    b'Nginx unattended upgrade: BLOCKED (no previous compatible Stable package)'):
         if marker in result.stdout:
             print(marker.decode('ascii'), flush=True)
+    for match in re.findall(rb'(?m)^APT unattended-upgrade duration: [0-9]+\.[0-9]s\r?$', result.stdout):
+        print(match.decode('ascii').strip(), flush=True)
     return result.stdout
 
 
@@ -233,8 +248,11 @@ def timeout_stage(output):
 
 def main():
     global WORK
+    wall_started = time.monotonic()
     WORK, sha, profile = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
     mode = sys.argv[4] if len(sys.argv) > 4 else 'compatibility'
+    print(f'VM resources: vCPU={os.environ.get("LITE_VM_CPUS", "2")}, '
+          f'RAM={os.environ.get("LITE_VM_RAM_MIB", "3072")} MiB', flush=True)
     vm = boot('initial boot')
     try:
         with duration('VM boot'):
@@ -278,12 +296,14 @@ def main():
         if len(urls) != 6 or urls[:3] != urls[3:]:
             raise RuntimeError('interactive installer: subscription URLs missing or changed')
         print('interactive installer: PASS', flush=True)
-        with duration('Checks'):
+        with duration('Checks (including APT)'):
             require(f'python3 /root/lite/probe.py verify {profile} {sha} {mode}', 'TLS, firewall, transports and renewal',
                     timeout=900, input=b'\n'.join(links[:len(names)] + urls[:3]) + b'\n', security_output=output)
-        with duration('Reboot'):
+        with duration('Poweroff SSH'):
             ssh('systemctl poweroff')
+        with duration('QEMU shutdown'):
             vm.wait(timeout=45)
+        with duration('Cold boot SSH'):
             vm = boot('cold boot')
             wait_ssh(vm, 'cold boot')
         with duration('Post-reboot checks'):
@@ -293,6 +313,7 @@ def main():
         if vm.poll() is None:
             vm.terminate()
             vm.wait(timeout=15)
+    print(f'Acceptance wall duration: {time.monotonic() - wall_started:.1f}s', flush=True)
 
 
 if __name__ == '__main__':

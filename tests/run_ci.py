@@ -14,6 +14,7 @@ SUITES = {
         'test_install_failures.InstallFailures',
         'test_lite_security.LiteSecurity',
         'test_git_identity.GitIdentity',
+        'test_fresh_local.FreshLocalRunner',
         'test_cover_sites.CoverResources',
     ),
     'covers': ('test_cover_sites.CoverVariants',),
