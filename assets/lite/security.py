@@ -44,6 +44,10 @@ APT_UNITS = APT_TIMERS + APT_SERVICES
 APT_MASKS = {'masked': (), 'masked-runtime': ('--runtime',)}
 
 
+def mask_path(unit, mask):
+    return Path('/run/systemd/system' if mask == 'masked-runtime' else '/etc/systemd/system') / unit
+
+
 def unit_state(unit):
     result = subprocess.run(['systemctl', 'is-enabled', unit], text=True, stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL, check=False)
@@ -60,8 +64,13 @@ def rollback(paths, services, apt_state=None):
     """Restore only this component's files and service states after a failure."""
     before = {unit: (active(unit), enabled(unit)) for unit in services}
     if apt_state is not None:
-        apt_state.update({unit: {'active': active(unit), 'enabled': unit_state(unit), 'masks': []}
-                          for unit in APT_UNITS})
+        for unit in APT_UNITS:
+            masks = []
+            for mask in APT_MASKS:
+                path = mask_path(unit, mask)
+                if path.is_symlink() and os.readlink(path) == '/dev/null':
+                    masks.append(mask)
+            apt_state[unit] = {'active': active(unit), 'enabled': unit_state(unit), 'masks': masks}
     with tempfile.TemporaryDirectory(prefix='lite-security-') as directory:
         saved = Path(directory)
         for index, path in enumerate(paths):
@@ -129,8 +138,7 @@ def rollback(paths, services, apt_state=None):
                             if restored != state['masks'][0]:
                                 raise RuntimeError(f'{unit} mask expected {state["masks"][0]}, got {restored}')
                             for mask in state['masks']:
-                                directory = '/run/systemd/system' if mask == 'masked-runtime' else '/etc/systemd/system'
-                                path = Path(directory) / unit
+                                path = mask_path(unit, mask)
                                 if not path.is_symlink() or os.readlink(path) != '/dev/null':
                                     raise RuntimeError(f'{unit} {mask} link not restored at {path}')
                         except Exception as error:
@@ -183,7 +191,9 @@ def configure_apt(apt):
             state = unit_state(unit)
             for mask, flags in APT_MASKS.items():
                 if state == mask:
-                    apt_state.setdefault(unit, {'masks': []})['masks'].append(mask)
+                    masks = apt_state.setdefault(unit, {'masks': []})['masks']
+                    if mask not in masks:
+                        masks.append(mask)
                     systemctl('unmask', *flags, unit)
                     state = unit_state(unit)
             apt_state.setdefault(unit, {'masks': []})['underlying'] = state

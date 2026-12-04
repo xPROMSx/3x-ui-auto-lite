@@ -15,7 +15,7 @@ class LiteSecurity(unittest.TestCase):
         import shutil
         timers = ('apt-daily.timer', 'apt-daily-upgrade.timer')
         workers = ('apt-daily.service', 'apt-daily-upgrade.service', 'unattended-upgrades.service')
-        for fault in ('unmask', 'verify', 'file'):
+        for fault in ('unmask', 'verify', 'file', 'package_unmask'):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 policy, pin = root / 'policy', root / 'pin'
@@ -75,6 +75,11 @@ class LiteSecurity(unittest.TestCase):
                     if str(Path(path).parent) in ('/etc/systemd/system', '/run/systemd/system'):
                         return '/dev/null'
                     return real_readlink(path)
+                def apt(*args):
+                    if fault == 'package_unmask':
+                        for item in masks.values():
+                            item.clear()
+                        raise RuntimeError('package failure')
                 with patch.object(security, 'APT_POLICY', policy), patch.object(security, 'APT_PIN', pin), \
                      patch.object(Path, 'read_text', read), patch.object(security, 'unit_state', side_effect=state), \
                      patch.object(Path, 'is_symlink', is_symlink), patch.object(security.os, 'readlink', side_effect=readlink), \
@@ -82,7 +87,7 @@ class LiteSecurity(unittest.TestCase):
                      patch.object(security, 'active', side_effect=lambda u: running[u]), \
                      patch.object(security, 'systemctl', side_effect=ctl), patch.object(security, 'run', side_effect=command):
                     with self.assertRaisesRegex(RuntimeError, 'failure') as failure:
-                        security.configure_apt(lambda *args: None)
+                        security.configure_apt(apt)
                     if fault == 'file':
                         self.assertIn('rollback failed', str(failure.exception))
                     else:
