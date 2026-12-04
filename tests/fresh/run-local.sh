@@ -142,6 +142,6 @@ printf '\nFresh matrix (%s), wall %ss\n' "$sha" "$((SECONDS - wall_started))"
 printf '%s\n' "${results[@]}"
 for index in "${!scenarios[@]}"; do
     printf '\n--- %s ---\n' "${scenarios[index]}"
-    rg 'duration:|PASS|FAIL|APT |cache:|VM resources:|RuntimeError:|Fresh failed|Boot diagnostic:'  "$source_dir/job-$index.log" | tail -35 || true
+    rg 'duration:|PASS|FAIL|APT |cache:|VM resources:|RuntimeError:|Fresh failed|Boot diagnostic:|Kernel diagnostic:'  "$source_dir/job-$index.log" | tail -35 || true
 done
 exit "$status"
