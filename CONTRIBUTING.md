@@ -1,6 +1,6 @@
 # Contributing to XRAY AUTO LITE
 
-**Development status:** the foundation is not an installable release. Do not run the inherited AUTO NGINX installer or publish LITE before acceptance.
+**Development status:** the first installer requires CI and clean-VPS acceptance before release. Do not run the inherited AUTO NGINX installer or publish LITE before acceptance.
 
 ## Development
 
@@ -10,7 +10,7 @@ Use repository-local Git identity xPROMSx <102687702+xPROMSx@users.noreply.githu
 
 ## Tests
 
-The current active workflow is LITE CI / Foundation. It runs on PRs to main (Draft included), pushes to main and manual dispatch, with read-only permissions. All current active tests run; no legacy jobs or publication workflows are enabled. Add real integration and clean-VPS coverage together with implemented features. No claim of installation acceptance at this stage.
+LITE CI runs on Draft PRs to main, pushes to main and manual dispatch with read-only permissions. Foundation validates commit identity, shell and workflow syntax, test completeness, common cover content and nonroot tests. The six Covers jobs each render and verify 432 combinations. The three Fresh jobs perform one installation each using KVM guests, real systemd and UFW, and Pebble HTTP-01. The mapping is Ubuntu 24.04 / REALITY, Ubuntu 26.04 / both, and Debian 13 / XHTTP. The VM harness requires hosted KVM and has no TCG fallback. Fresh verifies the pinned Pebble archive before starting the ACME and DNS fixtures. It uses the emitted client links via SSH stdin. CI reports the phase, component and exit status on failure where available. Raw guest logs, credentials and certificate keys stay in the temporary working directory and are not uploaded.
 
 On a development machine, run only safe tests (not an installer):
 
@@ -20,10 +20,11 @@ for script in "${scripts[@]}"; do bash -n "$script"; done
 shellcheck --severity=error "${scripts[@]}"
 python3 tests/run_ci.py --check-completeness
 python3 tests/run_ci.py --suite nonroot
+python3 tests/run_ci.py --suite covers
 git diff --check
 ```
 
-Use the canonical runner, not unittest discover. Register each active TestCase in exactly one suite. Targeted tests: python3 tests/run_ci.py --suite nonroot --test test_foundation.Foundation. Use a disposable environment for future privileged/systemd tests.
+Use the canonical runner, not unittest discover. Register each active TestCase in exactly one suite. Targeted tests: python3 tests/run_ci.py --suite nonroot --test test_foundation.Foundation. Use `--suite covers --test test_cover_sites.CoverVariants.test_a1` for one cover shard. The Fresh workflow invokes `bash tests/fresh/run.sh <image> <profile>` on hosted runners only.
 
 For bugs: reproduce RED, minimal fix, same test GREEN, then applicable suite. Do not weaken assertions or skip tests to obtain green. CI at final HEAD and the agreed acceptance level are required before merge. Report PASS / FAIL / IN PROGRESS / NOT RUN / BLOCKED accurately.
 

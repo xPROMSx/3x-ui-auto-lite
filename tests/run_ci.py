@@ -9,9 +9,13 @@ import unittest
 SUITES = {
     'nonroot': (
         'test_foundation.Foundation',
+        'test_connections.Connections',
+        'test_lite_config.LiteConfig',
+        'test_install_failures.InstallFailures',
         'test_git_identity.GitIdentity',
         'test_cover_sites.CoverResources',
     ),
+    'covers': ('test_cover_sites.CoverVariants',),
 }
 
 

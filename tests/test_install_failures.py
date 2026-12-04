@@ -1,0 +1,243 @@
+"""LITE failure paths adapted from the AUTO NGINX installer test fixtures."""
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'assets/lite'))
+import install
+
+
+class InstallFailures(unittest.TestCase):
+    def test_failed_or_corrupt_xray_download_cannot_reach_apt(self):
+        for downloaded in (False, True):
+            with self.subTest(downloaded=downloaded), tempfile.TemporaryDirectory() as tmp:
+                stage = Path(tmp)
+
+                def download(url, target):
+                    if not downloaded:
+                        raise RuntimeError('Download failed')
+                    target.write_bytes(b'wrong archive')
+
+                with patch.object(install, 'download', side_effect=download), patch.object(install, 'apt') as apt:
+                    with self.assertRaisesRegex(RuntimeError, 'SHA256 mismatch' if downloaded else 'Download'):
+                        install.install(stage, 'a' * 40, {'xhttp': 'x.example.test'}, 'en', stage)
+                    apt.assert_not_called()
+                    if downloaded:
+                        self.assertEqual(list((stage / 'xray-payload').iterdir()), [])
+
+    def test_invalid_staged_nginx_never_changes_active_files(self):
+        state = {'xhttp': {'domain': 'x.example.test', 'path': '/endpoint/'}}
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp)
+            main = stage / 'live.conf'
+            main.write_text('previous')
+            with patch.object(install, 'NGINX_MAIN', main), patch.object(install, 'ipv6_available', return_value=False), \
+                 patch.object(install.subprocess, 'run', return_value=install.subprocess.CompletedProcess([], 1, '', 'nginx -t rejected include')) as command, \
+                 patch.object(install, 'systemctl') as systemctl:
+                with self.assertRaisesRegex(RuntimeError, 'nginx -t'):
+                    install.apply_nginx(stage, state, True, set())
+                self.assertEqual(main.read_text(), 'previous')
+                self.assertEqual(tuple(command.call_args.args[0][:3]), ('nginx', '-t', '-c'))
+                systemctl.assert_not_called()
+
+    def test_acme_failure_restores_config_and_service(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp)
+            original = stage / 'previous.conf'
+            original.write_text('previous')
+            new = stage / 'created.conf'
+            real_run = install.run
+            real_subprocess = install.subprocess.run
+
+            def command(*args, **kwargs):
+                if args[0] == 'certbot':
+                    raise RuntimeError('ACME HTTP-01 failed')
+                return real_run(*args, **kwargs)
+
+            with patch.object(install, 'active', return_value=True), patch.object(install, 'systemctl') as systemctl, \
+                 patch.object(install.subprocess, 'run') as proc, \
+                 patch.object(install, 'run', side_effect=command):
+                def hostless(*args, **kwargs):
+                    if args[0][0] == 'systemctl':
+                        return install.subprocess.CompletedProcess(args[0], 0)
+                    return real_subprocess(*args, **kwargs)
+
+                proc.side_effect = hostless
+                with self.assertRaisesRegex(RuntimeError, 'ACME HTTP-01'):
+                    with install.applying(stage, [original, new]):
+                        original.write_text('bootstrap')
+                        new.write_text('bootstrap')
+                        install.certificate('x.example.test')
+                self.assertEqual(original.read_text(), 'previous')
+                self.assertFalse(new.exists())
+                systemctl.assert_any_call('restart', 'nginx.service')
+
+    def test_ufw_keeps_inactive_when_ssh_port_is_unconfirmed(self):
+        def command(*args, **kwargs):
+            if args[:2] == ('ufw', 'status'):
+                return 'Status: inactive'
+            if args[:2] == ('systemctl', 'show'):
+                return 'unknown endpoint'
+            return None
+
+        with patch.object(install, 'run', side_effect=command) as run, patch.object(install, 'active', return_value=True):
+            self.assertFalse(install.firewall())
+            self.assertNotIn(('ufw', '--force', 'enable'), [c.args for c in run.call_args_list])
+        self.assertEqual(install.ssh_ports('192.0.2.1 55555 192.0.2.2 2222', '[::]:22 (Stream)', ''), [22, 2222])
+        self.assertEqual(install.ssh_ports('', None, 'port 2222\n'), [2222])
+
+    def test_historical_nginx_vhost_and_router_are_retired(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for directory in ('sites-available', 'sites-enabled', 'stream-enabled'):
+                (root / directory).mkdir()
+            (root / 'stream-enabled/stream.conf').write_text('upstream xray {\n server 127.0.0.1:8443;\n}\n')
+            managed = root / 'sites-available/old.example.test'
+            managed.write_text('server { include /etc/nginx/snippets/includes.conf; }\n')
+            enabled = root / 'sites-enabled' / managed.name
+            enabled.symlink_to(managed)
+            foreign = root / 'sites-enabled/foreign.conf'
+            foreign.write_text('server { listen 8080; return 204; }\n')
+            with patch.object(install, 'NGINX', root):
+                self.assertEqual(install.legacy_nginx_paths(),
+                                 {enabled, root / 'stream-enabled/stream.conf'})
+            self.assertTrue(foreign.is_file())
+
+    def test_nginx_main_keeps_live_custom_include(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            original = root / 'nginx.conf'
+            include = root / 'admin-http.inc'
+            include.write_text('server { listen 8080; return 204; }\n')
+            original.write_text(f'worker_processes 2;\nevents {{}}\nhttp {{\n include {include};\n}}\n'
+                                'stream { include /etc/nginx/stream-enabled/*.conf; }\n')
+            with patch.object(install, 'NGINX', root), patch.object(install, 'NGINX_MAIN', original):
+                rendered = install.nginx_main(root / 'lite-http.inc', root / 'lite-stream.inc', {root / 'stream-enabled/stream.conf'})
+            self.assertIn(f'http {{\n include {root / "lite-http.inc"};\n\n include {include};', rendered)
+            self.assertIn('worker_processes 2;', rendered)
+            self.assertIn('include /etc/nginx/stream-enabled/*.conf;', rendered)
+            self.assertEqual(rendered.count('stream {'), 1)
+
+    def test_rollback_stops_and_disables_new_xray_before_deleting_unit(self):
+        for existing in (False, True):
+            with self.subTest(existing=existing), tempfile.TemporaryDirectory() as tmp:
+                stage = Path(tmp)
+                unit, runtime, uds = (stage / name for name in ('unit', 'runtime', 'uds'))
+                if existing:
+                    unit.write_text('old unit')
+                    runtime.write_text('old config')
+                    uds.mkdir()
+                live = enabled = existing
+                real_run = install.subprocess.run
+
+                def command(args, **kwargs):
+                    if args[0] != 'systemctl':
+                        return real_run(args, **kwargs)
+                    status = 1
+                    if args[1] == 'is-enabled':
+                        status = 0 if args[-1] == install.SERVICE and enabled else 1
+                    if args[1] == 'cat':
+                        status = 0 if args[-1] == install.SERVICE and unit.exists() else 1
+                    return install.subprocess.CompletedProcess(args, status)
+
+                def systemctl(action, *args):
+                    nonlocal live, enabled
+                    if args != (install.SERVICE,):
+                        return
+                    if action == 'stop':
+                        self.assertTrue(unit.exists() and runtime.exists())
+                        live = False
+                        (uds / 'live.sock').unlink(missing_ok=True)
+                    if action == 'disable':
+                        self.assertTrue(unit.exists())
+                        enabled = False
+                    if action in ('start', 'restart'):
+                        self.assertEqual(runtime.read_text(), 'old config')
+                        live = True
+                    if action == 'enable':
+                        enabled = True
+
+                with patch.object(install, 'UNIT', unit), patch.object(install, 'SOCKET_DIR', uds, create=True), \
+                     patch.object(install, 'active', side_effect=lambda name: name == install.SERVICE and live), \
+                     patch.object(install, 'systemctl', side_effect=systemctl), \
+                     patch.object(install.subprocess, 'run', side_effect=command):
+                    with self.assertRaisesRegex(RuntimeError, 'TLS rejected'):
+                        with install.applying(stage, [unit, runtime]):
+                            unit.write_text('new unit')
+                            runtime.write_text('new config')
+                            uds.mkdir(exist_ok=True)
+                            (uds / 'live.sock').touch()
+                            live = enabled = True
+                            raise RuntimeError('TLS rejected')
+                self.assertEqual((live, enabled), (existing, existing))
+                self.assertFalse((uds / 'live.sock').exists())
+                self.assertEqual((unit.exists(), runtime.exists()), (existing, existing))
+
+    def test_xray_unit_restarts_on_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            unit = Path(tmp) / 'xray.service'
+            with patch.object(install, 'UNIT', unit), patch.object(install, 'TMPFILES', Path(tmp) / 'tmpfiles'), \
+                 patch.object(install, 'run'), patch.object(install, 'systemctl'):
+                install.service_files(True)
+            self.assertIn('Restart=on-failure\n', unit.read_text())
+            self.assertNotIn('StandardError=null', unit.read_text())
+            self.assertIn(f'ExecStartPre=/usr/bin/rm -f -- {install.SOCKET_DIR}/xhttp.sock\n', unit.read_text())
+
+    def test_rollback_error_does_not_replace_install_error(self):
+        from contextlib import redirect_stderr
+        from io import StringIO
+
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp)
+            unit = stage / 'xray.service'
+            stderr = StringIO()
+
+            def systemctl(action, *args):
+                if action == 'disable':
+                    raise RuntimeError('cannot remove enablement')
+
+            with patch.object(install, 'UNIT', unit), patch.object(install, 'SOCKET_DIR', stage / 'uds'), \
+                 patch.object(install, 'active', return_value=False), \
+                 patch.object(install, 'systemctl', side_effect=systemctl), \
+                 patch.object(install.subprocess, 'run', return_value=install.subprocess.CompletedProcess([], 1)), \
+                 redirect_stderr(stderr):
+                with self.assertRaisesRegex(RuntimeError, 'TLS original error'):
+                    with install.applying(stage, [unit]):
+                        unit.touch()
+                        raise RuntimeError('TLS original error')
+            self.assertFalse(unit.exists())
+            self.assertIn('disable xray-auto-lite.service: cannot remove enablement', stderr.getvalue())
+
+    def test_install_runner_gives_child_eof_instead_of_menu_input(self):
+        probe = ('import sys; sys.path.insert(0, sys.argv[1]); import install; '
+                 'install.run(sys.executable, "-c", "import sys; sys.exit(17 if sys.stdin.read() else 0)")')
+        result = install.subprocess.run([sys.executable, '-c', probe, str(Path(install.__file__).parent)],
+                                        input='2\n0\n', text=True, capture_output=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_acme_webroot_creates_missing_var_www(self):
+        from contextlib import ExitStack
+        from types import SimpleNamespace
+
+        source = Path(install.__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as disk, ExitStack() as cleanup:
+            root = Path(disk)
+            webroot = root / 'var/www/xray-auto-lite-acme'
+            nginx = root / 'nginx'
+            nginx.mkdir()
+            main = nginx / 'nginx.conf'
+            main.write_text('user nginx;\n')
+            for name, value in {'ACME': webroot, 'NGINX': nginx, 'NGINX_MAIN': main}.items():
+                cleanup.enter_context(patch.object(install, name, value))
+            for name in ('download', 'extract_xray', 'apt', 'remove_legacy', 'install_nginx', 'save_state'):
+                cleanup.enter_context(patch.object(install, name))
+            cleanup.enter_context(patch.object(install, 'firewall', return_value=True))
+            cleanup.enter_context(patch.object(install.pwd, 'getpwnam', return_value=SimpleNamespace(pw_gid=123)))
+            cleanup.enter_context(patch.object(install.os, 'chown'))
+            cleanup.enter_context(patch.object(install.subprocess, 'run', return_value=SimpleNamespace(returncode=0)))
+            cleanup.enter_context(patch.object(install, 'legacy_nginx_paths', side_effect=RuntimeError('webroot prepared')))
+            with self.assertRaisesRegex(RuntimeError, 'webroot prepared'):
+                install.install(source, 'a' * 40, {'xhttp': 'x.example.test'}, 'en', root)
+            self.assertTrue(webroot.is_dir())

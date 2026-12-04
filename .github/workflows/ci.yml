@@ -53,3 +53,64 @@ jobs:
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
         run: git diff --check "$BASE"...HEAD
+
+  covers:
+    name: Covers / ${{ matrix.site }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        site: [A1, A2, A3, B1, B2, B3]
+        include:
+          - {site: A1, test: a1}
+          - {site: A2, test: a2}
+          - {site: A3, test: a3}
+          - {site: B1, test: b1}
+          - {site: B2, test: b2}
+          - {site: B3, test: b3}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - run: python3 tests/run_ci.py --suite covers --test "test_cover_sites.CoverVariants.test_$COVER_TEST"
+        env:
+          COVER_TEST: ${{ matrix.test }}
+
+  install:
+    name: Fresh / ${{ matrix.distro }} / ${{ matrix.profile }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {distro: "ubuntu:24.04", profile: reality, mode: compatibility}
+          - {distro: "ubuntu:26.04", profile: both, mode: compatibility}
+          - {distro: "debian:13", profile: xhttp, mode: clean}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Require hosted KVM
+        run: |
+          test -c /dev/kvm
+          sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+          test -r /dev/kvm && test -w /dev/kvm
+      - name: Install VM tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 initramfs-tools busybox-static linux-image-virtual
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/lite-cache/rootfs.tar
+          key: lite-rootfs-${{ matrix.profile }}-${{ hashFiles('tests/fresh/rootfs.Dockerfile') }}
+      - name: Install once and verify
+        env:
+          DISTRO: ${{ matrix.distro }}
+          PROFILE: ${{ matrix.profile }}
+          MODE: ${{ matrix.mode }}
+          LITE_ROOTFS_CACHE: ${{ runner.temp }}/lite-cache/rootfs.tar
+        run: bash tests/fresh/run.sh "$DISTRO" "$PROFILE" "$MODE"

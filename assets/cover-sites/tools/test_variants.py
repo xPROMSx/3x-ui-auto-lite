@@ -5,6 +5,7 @@ Creates isolated, temporary site roots, not permanent artefacts or runtime state
 from concurrent.futures import ProcessPoolExecutor
 from itertools import product
 from pathlib import Path
+import argparse
 import random
 import json
 import os
@@ -32,7 +33,13 @@ def check_variant_site(site):
     return f'{site}: {total} combinations, max {max_size} bytes, validated pages and resources: PASS'
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('site', nargs='?', choices=SITES)
+    args = parser.parse_args()
     try:
+        if args.site:
+            print(check_variant_site(args.site))
+            return 0
         with ProcessPoolExecutor(max_workers=min(os.cpu_count() or 1,6)) as executor:
             for result in executor.map(check_variant_site,SITES):
                 print(result,flush=True)
