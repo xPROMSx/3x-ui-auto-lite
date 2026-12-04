@@ -298,6 +298,8 @@ print('followup received')
                     result = b'nftables-multiport 2222'
                 elif args == ('apt-config', 'dump'):
                     result = apt
+                elif args[:2] == ('apt-config', 'shell'):
+                    result = b"ENABLE='1'\nUPDATE='1'\nUPGRADE='1'\nREBOOT='true'\nUSERS='true'\nTIME='03:30'\n"
                 elif args == ('apt-cache', 'policy'):
                     result = policy
                 elif args == ('apt-cache', 'policy', 'nginx'):
@@ -332,6 +334,71 @@ print('followup received')
                 self.assertIn('o=nginx', str(reported.exception))
                 self.assertIn('APT=FAILED', str(reported.exception))
                 self.assertNotIn('secret-token', str(reported.exception))
+
+    def test_security_apt_values_use_effective_case_insensitive_keys(self):
+        import os
+        from unittest.mock import patch
+        probe = fixture('probe')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            parts = root / 'parts'
+            parts.mkdir()
+            (parts / '10-earlier').write_text('APT::Periodic::enable "0";\n')
+            (parts / '99-lite').write_text('''APT::Periodic::Enable "1";
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+Unattended-Upgrade::Automatic-Reboot "true";
+Unattended-Upgrade::Automatic-Reboot-WithUsers "true";
+Unattended-Upgrade::Automatic-Reboot-Time "03:30";
+Unattended-Upgrade::Origins-Pattern { "origin=nginx,label=nginx,archive=stable"; };
+''')
+            master = root / 'apt.conf'
+            master.write_text(f'Dir::Etc::main "/dev/null";\nDir::Etc::parts "{parts}";\n')
+            env = {**os.environ, 'APT_CONFIG': str(master)}
+            def command(*args, **kwargs):
+                if args[:1] == ('apt-config',):
+                    return subprocess.run(args, env=env, capture_output=True, check=True)
+                if args == ('apt-cache', 'policy'):
+                    raise RuntimeError('past effective settings')
+                if args[:3] == ('fail2ban-client', 'get', 'sshd'):
+                    data = {'maxretry': b'5', 'findtime': b'1800', 'bantime': b'604800'}[args[3]]
+                elif args == ('fail2ban-client', '-d'):
+                    data = b'nftables-multiport 2222'
+                else:
+                    data = b''
+                return subprocess.CompletedProcess(args, 0, data)
+            with patch.object(probe, 'run', side_effect=command):
+                with self.assertRaisesRegex(RuntimeError, 'past effective settings'):
+                    probe.verify_security(True)
+                settings = parts / '99-lite'
+                settings.write_text(settings.read_text().replace('APT::Periodic::Enable "1";', 'APT::Periodic::Enable "0";'))
+                with self.assertRaisesRegex(probe.ProbeFailure, 'APT::Periodic::Enable 1'):
+                    probe.verify_security(True)
+
+    def test_dot_fixture_order_has_no_sysinit_cycle(self):
+        import os
+        script = (Path(__file__).parent / 'fresh/run.sh').read_text()
+        unit = script.split('cat > "$root/etc/systemd/system/lite-dot-fixture.service" <<\'UNIT\'\n', 1)[1].split('\nUNIT\n', 1)[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / 'lite-dot-fixture.service').write_text(unit + '\n')
+            env = {**os.environ, 'SYSTEMD_UNIT_PATH': tmp + ':/usr/lib/systemd/system'}
+            result = subprocess.run(['systemd-analyze', 'verify', 'lite-dot-fixture.service',
+                                     'systemd-resolved.service', 'sysinit.target'],
+                                    capture_output=True, text=True, env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_boot_timeout_reports_only_safe_ordering_cycle_evidence(self):
+        from unittest.mock import patch
+        acceptance = fixture('acceptance')
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'initial boot.serial.private.log'
+            path.write_bytes(b'secret-token\nFound ordering cycle lite-dot-fixture.service systemd-resolved.service\n')
+            with patch.object(acceptance, 'WORK', Path(tmp)), \
+                 patch.object(acceptance.time, 'monotonic', side_effect=[0, 181]):
+                with self.assertRaises(RuntimeError) as failure:
+                    acceptance.wait_ssh(None, 'initial boot')
+            self.assertIn('ordering cycle', str(failure.exception))
+            self.assertNotIn('secret-token', str(failure.exception))
 
     def test_reboot_rechecks_saved_subscription_bytes(self):
         import base64

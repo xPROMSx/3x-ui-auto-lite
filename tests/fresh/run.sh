@@ -115,6 +115,7 @@ done
 cat > "$root/etc/systemd/system/lite-dot-fixture.service" <<'UNIT'
 [Unit]
 Description=Route test DoT connections to the runner fixture
+DefaultDependencies=no
 Before=systemd-resolved.service
 [Service]
 Type=oneshot

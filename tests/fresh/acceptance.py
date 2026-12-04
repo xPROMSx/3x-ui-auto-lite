@@ -158,6 +158,11 @@ def wait_ssh(vm, phase):
         if ssh('test "$(cat /proc/1/comm)" = systemd').returncode == 0:
             return
         time.sleep(1)
+    serial = (WORK / f'{phase}.serial.private.log').read_bytes()
+    if (b'ordering cycle' in serial.lower() and b'lite-dot-fixture.service' in serial
+            and b'systemd-resolved.service' in serial):
+        raise RuntimeError('SSH on guest port 2222 did not become ready; systemd logged an ordering cycle '
+                           'and both lite-dot-fixture.service and systemd-resolved.service')
     raise RuntimeError('SSH on guest port 2222 did not become ready')
 
 

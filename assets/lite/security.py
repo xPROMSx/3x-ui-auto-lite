@@ -124,11 +124,17 @@ def configure_apt(apt):
         write(APT_PIN, 'Package: nginx\nPin: origin nginx.org\nPin-Priority: 900\n')
         for timer in timers:
             systemctl('enable', '--now', timer)
+        settings = (('REBOOT', 'Unattended-Upgrade::Automatic-Reboot', 'true'),
+                    ('USERS', 'Unattended-Upgrade::Automatic-Reboot-WithUsers', 'true'),
+                    ('TIME', 'Unattended-Upgrade::Automatic-Reboot-Time', '03:30'))
+        effective = run('apt-config', 'shell', *(item for name, key, _ in settings for item in (name, key)),
+                        capture=True).splitlines()
+        for name, key, value in settings:
+            if f"{name}='{value}'" not in effective:
+                raise RuntimeError(f'APT effective setting missing: {key} {value}')
         policy = run('apt-config', 'dump', capture=True)
-        for expected in ('Automatic-Reboot "true"', 'Automatic-Reboot-WithUsers "true"',
-                         'Automatic-Reboot-Time "03:30"', 'origin=nginx,label=nginx,archive=stable'):
-            if expected not in policy:
-                raise RuntimeError(f'APT effective setting missing: {expected}')
+        if 'origin=nginx,label=nginx,archive=stable' not in policy:
+            raise RuntimeError('APT effective origin missing: origin=nginx,label=nginx,archive=stable')
         for timer in timers:
             if not active(timer) or not enabled(timer):
                 raise RuntimeError(f'{timer} is not active and enabled')

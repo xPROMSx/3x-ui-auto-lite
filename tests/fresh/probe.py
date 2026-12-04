@@ -548,13 +548,20 @@ def verify_security(reboot):
             run('fail2ban-client', 'set', 'sshd', 'unbanip', test_ip, scenario='Fail2ban test unban')
         if test_ip.encode() in run('nft', 'list', 'ruleset', scenario='Fail2ban nft after unban').stdout:
             raise ProbeFailure('Fail2ban nft test IP remains banned', inspect.currentframe().f_lineno, 1)
+    settings = (('ENABLE', 'APT::Periodic::Enable', '1'),
+                ('UPDATE', 'APT::Periodic::Update-Package-Lists', '1'),
+                ('UPGRADE', 'APT::Periodic::Unattended-Upgrade', '1'),
+                ('REBOOT', 'Unattended-Upgrade::Automatic-Reboot', 'true'),
+                ('USERS', 'Unattended-Upgrade::Automatic-Reboot-WithUsers', 'true'),
+                ('TIME', 'Unattended-Upgrade::Automatic-Reboot-Time', '03:30'))
+    effective = run('apt-config', 'shell', *(item for name, key, _ in settings for item in (name, key)),
+                    scenario='APT effective settings').stdout.splitlines()
+    for name, key, value in settings:
+        if f"{name}='{value}'".encode() not in effective:
+            raise ProbeFailure(f'APT missing {key} {value}', inspect.currentframe().f_lineno, 1)
     apt = run('apt-config', 'dump', scenario='APT effective configuration').stdout
-    for item in (b'APT::Periodic::Enable "1"', b'APT::Periodic::Update-Package-Lists "1"',
-                 b'APT::Periodic::Unattended-Upgrade "1"', b'Automatic-Reboot "true"',
-                 b'Automatic-Reboot-WithUsers "true"', b'Automatic-Reboot-Time "03:30"',
-                 b'origin=nginx,label=nginx,archive=stable'):
-        if item not in apt:
-            raise ProbeFailure('APT missing ' + item.decode().replace('"', ''), inspect.currentframe().f_lineno, 1)
+    if b'origin=nginx,label=nginx,archive=stable' not in apt:
+        raise ProbeFailure('APT missing origin=nginx,label=nginx,archive=stable', inspect.currentframe().f_lineno, 1)
     apt_policy = run('apt-cache', 'policy', scenario='APT global policy').stdout
     source = re.search(rb'(?m)^\s*\d+ https://nginx\.org/packages/(?:ubuntu|debian) ([^/\s]+)/nginx [^\n]+\n\s*release ([^\r\n]+)', apt_policy)
     if not source:

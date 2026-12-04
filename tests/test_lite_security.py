@@ -11,6 +11,36 @@ import security
 
 
 class LiteSecurity(unittest.TestCase):
+    def test_configure_apt_reads_effective_reboot_values_case_insensitively(self):
+        import os
+        import subprocess
+        from contextlib import nullcontext
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            parts = root / 'parts'
+            parts.mkdir()
+            (parts / '10-earlier').write_text('Unattended-Upgrade::automatic-reboot "false";\n')
+            (parts / '99-lite').write_text(security.apt_config('ubuntu', 'origin=nginx,label=nginx,archive=stable'))
+            master = root / 'apt.conf'
+            master.write_text(f'Dir::Etc::main "/dev/null";\nDir::Etc::parts "{parts}";\n')
+            env = {**os.environ, 'APT_CONFIG': str(master)}
+            def command(*args, **kwargs):
+                if args[:1] == ('apt-config',):
+                    return subprocess.check_output(args, env=env, text=True)
+                if args == ('apt-cache', 'policy'):
+                    return (' 500 https://nginx.org/packages/ubuntu noble/nginx amd64 Packages\n'
+                            '     release o=nginx,a=stable,n=noble,l=nginx,c=nginx,b=amd64\n')
+                self.fail(f'unexpected command {args}')
+            with patch.object(security.Path, 'read_text', return_value='ID=ubuntu\nVERSION_CODENAME=noble\n'), \
+                 patch.object(security, 'rollback', return_value=nullcontext()), patch.object(security, 'run', side_effect=command), \
+                 patch.object(security, 'write'), patch.object(security, 'systemctl'), \
+                 patch.object(security, 'active', return_value=True), patch.object(security, 'enabled', return_value=True):
+                security.configure_apt(lambda *args: None)
+                (parts / '99-lite').write_text(security.apt_config('ubuntu', 'origin=nginx,label=nginx,archive=stable')
+                                               .replace('Automatic-Reboot "true"', 'Automatic-Reboot "false"'))
+                with self.assertRaisesRegex(RuntimeError, 'Automatic-Reboot true'):
+                    security.configure_apt(lambda *args: None)
+
     def test_configure_apt_reads_global_policy_for_release_metadata(self):
         from contextlib import nullcontext
         from unittest.mock import Mock
@@ -28,6 +58,8 @@ class LiteSecurity(unittest.TestCase):
                 return package
             if args == ('apt-config', 'dump'):
                 return apt_dump
+            if args[:2] == ('apt-config', 'shell'):
+                return "REBOOT='true'\nUSERS='true'\nTIME='03:30'\n"
             self.fail(f'unexpected command {args}')
         with patch.object(security.Path, 'read_text', return_value='ID=ubuntu\nVERSION_CODENAME=resolute\n'), \
              patch.object(security, 'rollback', return_value=nullcontext()), patch.object(security, 'run', side_effect=command), \
