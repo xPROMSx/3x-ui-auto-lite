@@ -1,8 +1,6 @@
 #!/bin/bash
 # XRAY AUTO LITE - https://github.com/xPROMSx/Xray-Auto-Lite
-# Inherited UI code from 3x-ui Auto Nginx, based on x-ui-pro-refactor by mozaroc
-# (github.com/mozaroc/3x-ui-pro), derived from x-ui-pro by GFW4Fun
-# (github.com/GFW4Fun/x-ui-pro).
+# UI adapted from 3X-UI AUTO NGINX.
 # Copyright (C) 2026 xPROMSx contributors
 # Material added by xPROMSx contributors is licensed GPL-3.0-only.
 # Inherited material keeps its authors' rights; see THIRD_PARTY_NOTICES.md.

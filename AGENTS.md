@@ -10,7 +10,6 @@ Do not edit AGENTS.md or CLAUDE.md unless the owner's task says so.
   Detect corruption, wrong OS or wrong architecture. Do not defend against a hostile archive author.
 - The goal is: it works, and it is easy to maintain. Fewer lines beat more checks.
 - XRAY AUTO LITE is an independent project for a clean personal Xray-core proxy installation without a web panel or database. The approved target architecture and scope are in docs/ARCHITECTURE.md. Do not manage unrelated software.
-- The original AUTO NGINX snapshot in Git history is development reference only. Do not run it or publish a LITE release before acceptance.
 - No migration, adoption, Update or Restore of AUTO NGINX installations or archives. Installation is an unconditional full rebuild of the proxy stack on a dedicated VPS; no detection-based refusal or YES confirmation for previous proxy installations. Give LITE its own identity and preserve unrelated resources and SSH. Keep TWPM compatibility through shared nginx routing without taking ownership of TWPM resources.
 
 ## 2. Simplicity rules (highest priority, above "be careful")
@@ -38,7 +37,7 @@ Do not edit AGENTS.md or CLAUDE.md unless the owner's task says so.
 
 ## 3. Keep (these protect real data, do not remove)
 
-- Secrets (panel credentials, client UUIDs, keys, tokens, subscription URLs, Backup contents)
+- Secrets (client UUIDs, keys, tokens, subscription URLs, Backup contents)
   never go to logs, argv, commits, PR text or screenshots. The repository is public.
 - Private files stay private (0600 / 0700, root-owned).
 - Backup archive integrity, nginx -t before replacing config,
@@ -76,7 +75,7 @@ Do not edit AGENTS.md or CLAUDE.md unless the owner's task says so.
 - Project-owned assets follow one selected ref (PROJECT_REF: main, a 40-hex SHA, or vX.Y.Z tag).
   No per-file fallback to main.
 - Component versions must have one source of truth. Select versions together with the Xray-only implementation.
-- Keep attribution and licenses (lineage GFW4Fun/x-ui-pro -> mozaroc/x-ui-pro -> mozaroc/3x-ui-pro, MHSanaei/3x-ui, LibreSpeed LGPL, GPL-3.0-only notices, additional terms in docs/NOTICE.md). Keep the credit line from docs/NOTICE.md in the installer start screen and main menu.
+- Preserve applicable copyright, license and authorship notices; see docs/NOTICE.md and THIRD_PARTY_NOTICES.md. Keep the credit line from docs/NOTICE.md in the installer start screen and main menu.
 - The documentation website is shared with AUTO NGINX and maintained outside this repository. Do not copy website source, a site builder, Pages/preview/deployment workflows or LITE-specific website infrastructure into LITE. Keep technical documentation, README graphics and support pages here. For any shared-site contributions preserve original publication URLs and applicable authorship notices; see docs/NOTICE.md.
 - For procedural website guides, explain the goal and expected result, then prerequisites, steps in execution order and a concrete success check. Give direct links to alternative scenarios near the beginning. Each independent scenario must be usable from preparation to verification without switching to another scenario; shared prerequisites and a clearly linked common verification are fine when genuinely identical. Put warnings and required commands before the actions they concern. State the machine and account for commands and the exact UI labels. Separate optional maintenance and rollback from the normal success path. Re-read the final guide as a novice before reporting completion. Preserve existing public anchors and attribution.
 - Use LITE-owned identities consistently across code, Backup/Restore, Update and tests; do not rename foreign resources or shared upstream paths indiscriminately.
