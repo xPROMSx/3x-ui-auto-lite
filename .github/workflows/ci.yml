@@ -86,9 +86,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {distro: "ubuntu:24.04", profile: reality}
-          - {distro: "ubuntu:26.04", profile: both}
-          - {distro: "debian:13", profile: xhttp}
+          - {distro: "ubuntu:24.04", profile: reality, mode: compatibility}
+          - {distro: "ubuntu:26.04", profile: both, mode: compatibility}
+          - {distro: "debian:13", profile: xhttp, mode: clean}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -111,5 +111,6 @@ jobs:
         env:
           DISTRO: ${{ matrix.distro }}
           PROFILE: ${{ matrix.profile }}
+          MODE: ${{ matrix.mode }}
           LITE_ROOTFS_CACHE: ${{ runner.temp }}/lite-cache/rootfs.tar
-        run: bash tests/fresh/run.sh "$DISTRO" "$PROFILE"
+        run: bash tests/fresh/run.sh "$DISTRO" "$PROFILE" "$MODE"

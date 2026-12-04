@@ -64,6 +64,8 @@ class Connections(unittest.TestCase):
         changed = probe.outbound(uri, 'xhttp', wrong_uuid=True)
         self.assertEqual(exported['streamSettings']['xhttpSettings']['path'], state['xhttp']['path'])
         self.assertEqual(exported['streamSettings']['xhttpSettings']['mode'], 'stream-one')
+        self.assertEqual(exported['streamSettings']['tlsSettings']['certificates'],
+                         [{'certificateFile': probe.ISSUER, 'usage': 'verify'}])
         identity = changed['settings']['vnext'][0]['users'][0]
         self.assertNotEqual(identity['id'], client)
         identity['id'] = client
@@ -72,8 +74,10 @@ class Connections(unittest.TestCase):
     def test_fresh_failure_output_keeps_only_safe_component_and_exit(self):
         failure = fixture('acceptance').installer_failure
         payload = (b'vless://test-uuid@example.test/?path=%2Fsecret\n'
-                   b'XRAY AUTO LITE: Xray staged config.json (exit 23): secret content\n')
-        self.assertEqual(failure(payload), 'Xray staged configuration (component exit 23)')
+                   b'LITE phase: ACME webroot\n'
+                   b'LITE failure: {"type":"FileNotFoundError","file":"install.py","line":478,"errno":2,"exit":null}\n'
+                   b'XRAY AUTO LITE: secret content\n')
+        self.assertEqual(failure(payload), 'ACME webroot: FileNotFoundError at install.py:478, errno=2')
 
 
     def test_fresh_manager_waits_for_menu_before_sending_next_action(self):

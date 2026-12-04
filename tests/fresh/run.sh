@@ -6,7 +6,7 @@ set -Eeuo pipefail
 started=$SECONDS
 
 [[ -r /dev/kvm && -w /dev/kvm ]] || { echo 'KVM device unavailable or inaccessible'; exit 1; }
-distro=$1 profile=$2
+distro=$1 profile=$2 mode=${3:-compatibility}
 workspace=$(git rev-parse --show-toplevel)
 sha=$(git rev-parse HEAD)
 work=$(mktemp -d)
@@ -68,7 +68,8 @@ for port in 14000 15000; do
     curl -fsS --noproxy '*' --cacert "$pebble_dir/acme.crt" --retry 10 --retry-connrefused --retry-max-time 20 \
         --connect-timeout 2 --max-time 5 --connect-to "10.0.2.2:$port:127.0.0.1:$port" "https://10.0.2.2:$port/$endpoint" -o "$output"
 done
-kill -0 "$dns_pid" "$pebble_pid"
+kill -0 "$dns_pid"
+kill -0 "$pebble_pid"
 
 sudo bash -s -- "$work" "$workspace" "$version" <<'ROOT'
 set -euo pipefail
@@ -99,4 +100,4 @@ mkfs.ext4 -q -F -d "$root" "$work/disk.raw"
 chmod 0666 "$work/disk.raw"
 ROOT
 printf 'Preparation duration: %ss\n' "$((SECONDS - started))"
-python3 tests/fresh/acceptance.py "$work" "$sha" "$profile"
+python3 tests/fresh/acceptance.py "$work" "$sha" "$profile" "$mode"

@@ -183,6 +183,7 @@ class InstallFailures(unittest.TestCase):
                 install.service_files(True)
             self.assertIn('Restart=on-failure\n', unit.read_text())
             self.assertNotIn('StandardError=null', unit.read_text())
+            self.assertIn(f'ExecStartPre=/usr/bin/rm -f -- {install.SOCKET_DIR}/xhttp.sock\n', unit.read_text())
 
     def test_rollback_error_does_not_replace_install_error(self):
         from contextlib import redirect_stderr
@@ -215,3 +216,28 @@ class InstallFailures(unittest.TestCase):
         result = install.subprocess.run([sys.executable, '-c', probe, str(Path(install.__file__).parent)],
                                         input='2\n0\n', text=True, capture_output=True, timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_acme_webroot_creates_missing_var_www(self):
+        from contextlib import ExitStack
+        from types import SimpleNamespace
+
+        source = Path(install.__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as disk, ExitStack() as cleanup:
+            root = Path(disk)
+            webroot = root / 'var/www/xray-auto-lite-acme'
+            nginx = root / 'nginx'
+            nginx.mkdir()
+            main = nginx / 'nginx.conf'
+            main.write_text('user nginx;\n')
+            for name, value in {'ACME': webroot, 'NGINX': nginx, 'NGINX_MAIN': main}.items():
+                cleanup.enter_context(patch.object(install, name, value))
+            for name in ('download', 'extract_xray', 'apt', 'remove_legacy', 'install_nginx', 'save_state'):
+                cleanup.enter_context(patch.object(install, name))
+            cleanup.enter_context(patch.object(install, 'firewall', return_value=True))
+            cleanup.enter_context(patch.object(install.pwd, 'getpwnam', return_value=SimpleNamespace(pw_gid=123)))
+            cleanup.enter_context(patch.object(install.os, 'chown'))
+            cleanup.enter_context(patch.object(install.subprocess, 'run', return_value=SimpleNamespace(returncode=0)))
+            cleanup.enter_context(patch.object(install, 'legacy_nginx_paths', side_effect=RuntimeError('webroot prepared')))
+            with self.assertRaisesRegex(RuntimeError, 'webroot prepared'):
+                install.install(source, 'a' * 40, {'xhttp': 'x.example.test'}, 'en', root)
+            self.assertTrue(webroot.is_dir())

@@ -48,8 +48,12 @@ class TCPDNS(socketserver.StreamRequestHandler):
             self.wfile.write(struct.pack('!H', len(response)) + response)
 
 
+class TCPServer(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+
+
 if __name__ == '__main__':
     endpoint = ('127.0.0.1', 1053)
-    with socketserver.UDPServer(endpoint, DNS) as udp, socketserver.ThreadingTCPServer(endpoint, TCPDNS) as tcp:
+    with socketserver.UDPServer(endpoint, DNS) as udp, TCPServer(endpoint, TCPDNS) as tcp:
         threading.Thread(target=udp.serve_forever, daemon=True).start()
         tcp.serve_forever()

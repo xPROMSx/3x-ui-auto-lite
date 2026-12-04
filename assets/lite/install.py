@@ -7,6 +7,7 @@ import argparse
 from contextlib import contextmanager, closing
 import hashlib
 import ipaddress
+import json
 import os
 from pathlib import Path
 import pwd
@@ -17,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 import zipfile
 
 from config import certificate_name, new_state, nginx_http, nginx_stream, save_state, valid_hostname, xray_config
@@ -44,12 +46,18 @@ INSTALL_PACKAGES = ['ca-certificates', 'curl', 'gpg', 'certbot', 'ufw']
 WORKER = 'xray-auto-lite'
 
 
+class CommandError(RuntimeError):
+    def __init__(self, component, code, reason=None):
+        self.returncode = code
+        super().__init__(f'{component} failed (exit {code})' + (f': {reason}' if reason else ''))
+
+
 def run(*args, capture=False, private=False, env=None, label=None):
     process = subprocess.run(args, text=True, env=env, check=False, stdin=subprocess.DEVNULL,
                              stdout=subprocess.PIPE if capture else subprocess.DEVNULL if private else None,
                              stderr=subprocess.DEVNULL if private else None)
     if process.returncode:
-        raise RuntimeError(f'{label or args[0]} failed (exit {process.returncode})')
+        raise CommandError(label or args[0], process.returncode)
     return process.stdout if capture else None
 
 
@@ -298,7 +306,7 @@ def apply_nginx(stage, state, tls, ignored, source=None):
         reason = result.stderr.strip()
         if 'xhttp' in state:
             reason = reason.replace(state['xhttp']['path'], '[XHTTP path]')
-        raise RuntimeError(f'Nginx staged {"TLS" if tls else "HTTP-01"} configuration (exit {result.returncode}): {reason}')
+        raise CommandError(f'Nginx staged {"TLS" if tls else "HTTP-01"} configuration', result.returncode, reason)
     write(NGINX_HTTP, http.read_text(), 0o600)
     write(NGINX_STREAM, stream.read_text())
     write(NGINX_MAIN, nginx_main(NGINX_HTTP, NGINX_STREAM, ignored, source))
@@ -314,6 +322,8 @@ def certificate(domain):
 
 
 def service_files(xhttp, nginx_group='nginx'):
+    # SIGKILL leaves the dedicated UNIX socket behind. Xray cannot bind it again.
+    cleanup = f'ExecStartPre=/usr/bin/rm -f -- {SOCKET_DIR}/xhttp.sock\n' if xhttp else ''
     write(UNIT, f"""[Unit]
 Description=XRAY AUTO LITE
 After=network.target systemd-tmpfiles-setup.service
@@ -323,7 +333,7 @@ Type=exec
 User={WORKER}
 Group={WORKER}
 Environment=XRAY_LOCATION_ASSET={LIB}
-ExecStart={LIB}/xray run -config {RUNTIME}/config.json
+{cleanup}ExecStart={LIB}/xray run -config {RUNTIME}/config.json
 NoNewPrivileges=true
 Restart=on-failure
 RestartSec=1s
@@ -448,7 +458,7 @@ def install(source, sha, domains, language, stage):
                        for key in ('private_key', 'public_key', 'short_id')), state.get('xhttp', {}).get('path')):
             if secret:
                 reason = reason.replace(secret, '[private]')
-        raise RuntimeError(f'Xray staged config.json (exit {checked.returncode}): {reason}')
+        raise CommandError('Xray staged config.json', checked.returncode, reason)
 
     apt('update')
     apt('install', '-y', '--no-install-recommends', *INSTALL_PACKAGES)
@@ -475,7 +485,8 @@ def install(source, sha, domains, language, stage):
         directory.mkdir(exist_ok=True)
         os.chown(directory, 0, 0)
         directory.chmod(0o755)
-    ACME.mkdir(mode=0o755, exist_ok=True)
+    print('LITE phase: ACME webroot', flush=True)
+    ACME.mkdir(mode=0o755, parents=True, exist_ok=True)
     legacy = legacy_nginx_paths()
     # nginx.org already has Stream built in. Retire only the distro's loader.
     loader = NGINX / 'modules-enabled/50-mod-stream.conf'
@@ -539,6 +550,11 @@ def main():
         with tempfile.TemporaryDirectory(prefix='xray-lite-') as directory:
             install(Path(__file__).resolve().parents[2], args.sha, domains, args.language, Path(directory))
     except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as error:
+        frame = next(frame for frame in reversed(traceback.extract_tb(error.__traceback__))
+                     if Path(frame.filename).parent == Path(__file__).parent)
+        failure = {'type': type(error).__name__, 'file': Path(frame.filename).name, 'line': frame.lineno,
+                   'errno': getattr(error, 'errno', None), 'exit': getattr(error, 'returncode', None)}
+        print(f'LITE failure: {json.dumps(failure)}', file=sys.stderr)
         print(f'XRAY AUTO LITE: {error}', file=sys.stderr)
         return 1
     return 0

@@ -3,6 +3,7 @@
 # Copyright (C) 2026 xPROMSx contributors
 # SPDX-License-Identifier: GPL-3.0-only
 from contextlib import contextmanager
+import json
 import os
 from pathlib import Path
 import re
@@ -114,50 +115,46 @@ def require(command, phase, **kwargs):
     return result.stdout
 
 
+def last_phase(output):
+    phases = re.findall(rb'(?m)^LITE phase: ([A-Za-z0-9 -]{1,48})\r?$', output)
+    return phases[-1].decode('ascii') if phases else 'manager input'
+
+
 def installer_failure(output):
-    # Report only fixed labels and numeric status from the captured terminal.
-    parts = (
-        (rb'APT (?:update|install)', 'APT package operation'),
-        (rb'ACME HTTP-01', 'Certbot HTTP-01 certificate issuance'),
-        (rb'Nginx staged (?:TLS|HTTP-01) configuration', 'Nginx staged configuration'),
-        (rb'Xray staged config.json', 'Xray staged configuration'),
-        (rb'systemctl (?:restart|enable --now) [a-z.-]+', 'systemd service operation'),
-        (rb'xray-auto-lite.service (?:exited before opening|did not open)', 'Xray listener startup'),
-        (rb'Xray Xray-linux-64.zip: SHA256 mismatch', 'Xray archive integrity'),
-        (rb'Download https://', 'component download'),
-    )
-    for line in output.splitlines():
-        if line.startswith(b'XRAY AUTO LITE: '):
-            for pattern, component in parts:
-                if re.match(pattern, line[len(b'XRAY AUTO LITE: '):]):
-                    code = re.search(rb'\(exit ([0-9]+)\)', line)
-                    return component + (f' (component exit {int(code[1])})' if code else '')
-            return 'installer rejected an operation'
-    if b'Cannot download LITE source' in output:
-        return 'LITE source download failed'
-    return 'manager did not emit matching installed links'
+    details = []
+    for line in reversed(output.splitlines()):
+        if not line.startswith(b'LITE failure: '):
+            continue
+        failure = json.loads(line[len(b'LITE failure: '):])
+        kind, file = failure['type'], failure['file']
+        if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', kind) and re.fullmatch(r'[a-z_]+\.py', file):
+            details.append(f'{kind} at {file}:{int(failure["line"])}')
+        for field in ('errno', 'exit'):
+            if type(failure.get(field)) is int:
+                details.append(f'{field}={failure[field]}')
+        break
+    return ': '.join((last_phase(output), ', '.join(details) or 'manager did not emit matching installed links'))
 
 
 def timeout_stage(output):
-    phases = re.findall(
-        rb'(?m)^LITE phase: (operation lock|bootstrap APT|project source|Xray archive|APT update|APT install|UFW|'
-        rb'Nginx HTTP-01|Nginx TLS|Certbot HTTP-01|Xray systemd)\r?$', output)
     if len(MAIN_MENU.findall(output)) >= 2:
         return 'manager after installation (waiting for connection display or exit)'
-    if phases:
-        return phases[-1].decode('ascii')
-    return 'manager before noninteractive installation'
+    return last_phase(output)
 
 
 def main():
     global WORK
     WORK, sha, profile = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+    mode = sys.argv[4] if len(sys.argv) > 4 else 'compatibility'
     vm = boot()
     try:
         with duration('VM boot'):
             wait_ssh(vm)
         require('update-ca-certificates', 'guest ACME trust setup')
-        require('python3 /root/lite/probe.py seed', 'foreign fixtures')
+        if mode == 'compatibility':
+            require('python3 /root/lite/probe.py seed', 'foreign fixtures')
+        else:
+            require('test ! -e /etc/nginx/nginx.conf', 'clean Nginx precondition')
         choice, names = {
             'reality': ('1', ['reality.lite.example']),
             'both': ('3', ['reality.lite.example', 'xhttp.lite.example']),
@@ -184,7 +181,7 @@ def main():
                                + (f'; Xray {suffix}' if suffix else ''))
         print('interactive installer: PASS', flush=True)
         with duration('Checks'):
-            require(f'python3 /root/lite/probe.py verify {profile} {sha}', 'TLS, firewall, transports and renewal',
+            require(f'python3 /root/lite/probe.py verify {profile} {sha} {mode}', 'TLS, firewall, transports and renewal',
                     timeout=360, input=b'\n'.join(links[:len(names)]) + b'\n')
         with duration('Reboot'):
             ssh('systemctl poweroff')
@@ -192,7 +189,7 @@ def main():
             vm = boot()
             wait_ssh(vm)
         with duration('Post-reboot checks'):
-            require(f'python3 /root/lite/probe.py reboot {profile} {sha}', 'reboot and saved service state', timeout=180)
+            require(f'python3 /root/lite/probe.py reboot {profile} {sha} {mode}', 'reboot and saved service state', timeout=180)
     finally:
         if vm.poll() is None:
             vm.terminate()
