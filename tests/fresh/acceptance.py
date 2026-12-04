@@ -41,6 +41,9 @@ def duration(phase):
 def manager_session(args, initial, timeout):
     output = bytearray()
     followup = 0
+    phase_name = None
+    phase_started = time.monotonic()
+    phase_offset = 0
     deadline = time.monotonic() + timeout
     with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT) as proc, DefaultSelector() as reader:
@@ -56,6 +59,13 @@ def manager_session(args, initial, timeout):
                     proc.wait(timeout=max(0, deadline - time.monotonic()))
                     return subprocess.CompletedProcess(args, proc.returncode, bytes(output))
                 output.extend(chunk)
+                for match in re.finditer(rb'(?m)^LITE phase: ([A-Za-z0-9 -]{1,48})\r?$', output[phase_offset:]):
+                    now = time.monotonic()
+                    if phase_name is not None:
+                        print(f'Install {phase_name} duration: {now - phase_started:.1f}s', flush=True)
+                    phase_name = match.group(1).decode('ascii')
+                    phase_started = now
+                    phase_offset += match.end()
                 if followup == 0 and re.search(rb'(?m)^Installation failed\.\r?$', output):
                     return subprocess.CompletedProcess(args, 1, bytes(output))
                 if followup == 0 and len(MAIN_MENU.findall(output)) >= 2:
@@ -201,6 +211,8 @@ def require(command, phase, *, security_output=b'', **kwargs):
                    b'Nginx unattended upgrade: BLOCKED (no previous compatible Stable package)'):
         if marker in result.stdout:
             print(marker.decode('ascii'), flush=True)
+    for match in re.findall(rb'(?m)^APT unattended-upgrade duration: [0-9]+\.[0-9]s\r?$', result.stdout):
+        print(match.decode('ascii').strip(), flush=True)
     return result.stdout
 
 
@@ -286,9 +298,11 @@ def main():
         with duration('Checks (including APT)'):
             require(f'python3 /root/lite/probe.py verify {profile} {sha} {mode}', 'TLS, firewall, transports and renewal',
                     timeout=900, input=b'\n'.join(links[:len(names)] + urls[:3]) + b'\n', security_output=output)
-        with duration('Reboot'):
+        with duration('Poweroff SSH'):
             ssh('systemctl poweroff')
+        with duration('QEMU shutdown'):
             vm.wait(timeout=45)
+        with duration('Cold boot SSH'):
             vm = boot('cold boot')
             wait_ssh(vm, 'cold boot')
         with duration('Post-reboot checks'):
