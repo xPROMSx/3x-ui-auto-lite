@@ -11,6 +11,122 @@ import security
 
 
 class LiteSecurity(unittest.TestCase):
+    def test_apt_mask_rollback_restores_runtime_timer_and_files(self):
+        import shutil
+        timers = ('apt-daily.timer', 'apt-daily-upgrade.timer')
+        workers = ('apt-daily.service', 'apt-daily-upgrade.service', 'unattended-upgrades.service')
+        for fault in ('unmask', 'verify'):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                policy, pin = root / 'policy', root / 'pin'
+                policy.write_text('previous policy')
+                pin.write_text('previous pin')
+                masks = {unit: set() for unit in timers + workers}
+                masks[timers[0]] = {'masked', 'masked-runtime'}
+                masks[workers[0]] = {'masked-runtime'}
+                underlying = {unit: ('enabled-runtime' if unit == timers[0] else 'disabled' if unit in timers else 'static')
+                              for unit in timers + workers}
+                running = {unit: unit == timers[0] for unit in timers + workers}
+                calls = []
+                def state(unit):
+                    return next((name for name in ('masked', 'masked-runtime') if name in masks[unit]), underlying[unit])
+                def ctl(action, *args):
+                    unit = args[-1]
+                    calls.append((action, *args))
+                    mask = 'masked-runtime' if '--runtime' in args else 'masked'
+                    if action == 'unmask':
+                        if fault == 'unmask' and unit == workers[0]:
+                            raise RuntimeError('unmask failure')
+                        masks[unit].remove(mask)
+                    elif action == 'mask':
+                        masks[unit].add(mask)
+                    elif action == 'enable':
+                        underlying[unit] = 'enabled-runtime' if '--runtime' in args else 'enabled'
+                        if '--now' in args:
+                            running[unit] = True
+                    elif action == 'disable':
+                        underlying[unit] = 'disabled'
+                    elif action in ('start', 'stop'):
+                        running[unit] = action == 'start'
+                def command(*args, **kwargs):
+                    if args[0] == 'cp':
+                        shutil.copy2(args[-2], args[-1], follow_symlinks=False)
+                        return None
+                    elif args == ('apt-cache', 'policy'):
+                        return ' 500 https://nginx.org/packages/ubuntu noble/nginx amd64 Packages\n     release o=nginx,a=stable,n=noble,l=nginx,c=nginx,b=amd64\n'
+                    elif args[:2] == ('apt-config', 'shell'):
+                        raise RuntimeError('verification failure')
+                    elif args[:2] == ('systemctl', 'show'):
+                        return 'loaded'
+                    raise AssertionError(args)
+                real_read = Path.read_text
+                real_symlink = Path.is_symlink
+                real_readlink = security.os.readlink
+                def read(path, *args, **kwargs):
+                    return 'ID=ubuntu\nVERSION_CODENAME=noble\n' if str(path) == '/etc/os-release' else real_read(path, *args, **kwargs)
+                def is_symlink(path):
+                    parent = str(path.parent)
+                    if parent in ('/etc/systemd/system', '/run/systemd/system') and path.name in masks:
+                        return ('masked' if parent.startswith('/etc') else 'masked-runtime') in masks[path.name]
+                    return real_symlink(path)
+                def readlink(path):
+                    if str(Path(path).parent) in ('/etc/systemd/system', '/run/systemd/system'):
+                        return '/dev/null'
+                    return real_readlink(path)
+                with patch.object(security, 'APT_POLICY', policy), patch.object(security, 'APT_PIN', pin), \
+                     patch.object(Path, 'read_text', read), patch.object(security, 'unit_state', side_effect=state), \
+                     patch.object(Path, 'is_symlink', is_symlink), patch.object(security.os, 'readlink', side_effect=readlink), \
+                     patch.object(security, 'enabled', side_effect=lambda u: underlying[u] == 'enabled'), \
+                     patch.object(security, 'active', side_effect=lambda u: running[u]), \
+                     patch.object(security, 'systemctl', side_effect=ctl), patch.object(security, 'run', side_effect=command):
+                    with self.assertRaisesRegex(RuntimeError, 'failure') as failure:
+                        security.configure_apt(lambda *args: None)
+                    self.assertNotIn('rollback failed', str(failure.exception))
+                self.assertEqual(policy.read_text(), 'previous policy')
+                self.assertEqual(pin.read_text(), 'previous pin')
+                self.assertEqual(masks[timers[0]], {'masked', 'masked-runtime'})
+                self.assertEqual(masks[workers[0]], {'masked-runtime'})
+                self.assertEqual(underlying[timers[0]], 'enabled-runtime')
+                self.assertTrue(running[timers[0]])
+                self.assertFalse(any(c[0] in ('start', 'stop', 'restart', 'enable', 'disable') and c[-1] in workers for c in calls))
+
+    def test_masked_apt_timers_and_workers(self):
+        from contextlib import nullcontext
+        timers = ('apt-daily.timer', 'apt-daily-upgrade.timer')
+        workers = ('apt-daily.service', 'apt-daily-upgrade.service', 'unattended-upgrades.service')
+        for masked in (timers, workers):
+            with self.subTest(masked=masked):
+                states = {unit: ('masked' if unit in masked else 'disabled' if unit in timers else 'static')
+                          for unit in timers + workers}
+                def systemctl(action, *args):
+                    unit = args[-1]
+                    if action == 'unmask':
+                        states[unit] = 'disabled' if unit in timers else 'static'
+                    elif action == 'enable':
+                        if states[unit] == 'masked':
+                            raise RuntimeError(f'{unit} masked')
+                        states[unit] = 'enabled'
+                def command(*args, **kwargs):
+                    if args == ('apt-cache', 'policy'):
+                        return ' 500 https://nginx.org/packages/ubuntu noble/nginx amd64 Packages\n     release o=nginx,a=stable,n=noble,l=nginx,c=nginx,b=amd64\n'
+                    if args[:2] == ('apt-config', 'shell'):
+                        return "REBOOT='true'\nUSERS='true'\nTIME='03:30'\n"
+                    if args == ('apt-config', 'dump'):
+                        return 'origin=nginx,label=nginx,archive=stable'
+                    if args[:2] == ('systemctl', 'is-enabled'):
+                        return states[args[-1]]
+                    if args[:2] == ('systemctl', 'show'):
+                        return 'masked' if states[args[2]] == 'masked' else 'loaded'
+                    raise AssertionError(args)
+                with patch.object(security.Path, 'read_text', return_value='ID=ubuntu\nVERSION_CODENAME=noble\n'), \
+                     patch.object(security, 'rollback', return_value=nullcontext()), patch.object(security, 'run', side_effect=command), \
+                     patch.object(security, 'write'), patch.object(security, 'systemctl', side_effect=systemctl), \
+                     patch.object(security, 'unit_state', side_effect=lambda unit: states[unit]), \
+                     patch.object(security, 'active', return_value=True), patch.object(security, 'enabled', return_value=True):
+                    security.configure_apt(lambda *args: None)
+                self.assertEqual([states[u] for u in timers], ['enabled', 'enabled'])
+                self.assertEqual([states[u] for u in workers], ['static'] * 3)
+
     def test_configure_apt_reads_effective_reboot_values_case_insensitively(self):
         import os
         import subprocess
@@ -30,10 +146,13 @@ class LiteSecurity(unittest.TestCase):
                 if args == ('apt-cache', 'policy'):
                     return (' 500 https://nginx.org/packages/ubuntu noble/nginx amd64 Packages\n'
                             '     release o=nginx,a=stable,n=noble,l=nginx,c=nginx,b=amd64\n')
+                if args[:2] == ('systemctl', 'show'):
+                    return 'loaded'
                 self.fail(f'unexpected command {args}')
             with patch.object(security.Path, 'read_text', return_value='ID=ubuntu\nVERSION_CODENAME=noble\n'), \
                  patch.object(security, 'rollback', return_value=nullcontext()), patch.object(security, 'run', side_effect=command), \
                  patch.object(security, 'write'), patch.object(security, 'systemctl'), \
+                 patch.object(security, 'unit_state', side_effect=lambda unit: 'enabled' if unit.endswith('.timer') else 'static'), \
                  patch.object(security, 'active', return_value=True), patch.object(security, 'enabled', return_value=True):
                 security.configure_apt(lambda *args: None)
                 (parts / '99-lite').write_text(security.apt_config('ubuntu', 'origin=nginx,label=nginx,archive=stable')
@@ -60,10 +179,13 @@ class LiteSecurity(unittest.TestCase):
                 return apt_dump
             if args[:2] == ('apt-config', 'shell'):
                 return "REBOOT='true'\nUSERS='true'\nTIME='03:30'\n"
+            if args[:2] == ('systemctl', 'show'):
+                return 'loaded'
             self.fail(f'unexpected command {args}')
         with patch.object(security.Path, 'read_text', return_value='ID=ubuntu\nVERSION_CODENAME=resolute\n'), \
              patch.object(security, 'rollback', return_value=nullcontext()), patch.object(security, 'run', side_effect=command), \
              patch.object(security, 'write'), patch.object(security, 'systemctl'), \
+             patch.object(security, 'unit_state', side_effect=lambda unit: 'enabled' if unit.endswith('.timer') else 'static'), \
              patch.object(security, 'active', return_value=True), patch.object(security, 'enabled', return_value=True):
             security.configure_apt(Mock())
 

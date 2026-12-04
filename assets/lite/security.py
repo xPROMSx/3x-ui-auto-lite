@@ -38,6 +38,16 @@ APT_POLICY = Path('/etc/apt/apt.conf.d/99zz-xray-auto-lite')
 APT_PIN = Path('/etc/apt/preferences.d/xray-auto-lite-nginx')
 SWAP = Path('/swapfile')
 FSTAB = Path('/etc/fstab')
+APT_TIMERS = ('apt-daily.timer', 'apt-daily-upgrade.timer')
+APT_SERVICES = ('apt-daily.service', 'apt-daily-upgrade.service', 'unattended-upgrades.service')
+APT_UNITS = APT_TIMERS + APT_SERVICES
+APT_MASKS = {'masked': (), 'masked-runtime': ('--runtime',)}
+
+
+def unit_state(unit):
+    result = subprocess.run(['systemctl', 'is-enabled', unit], text=True, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, check=False)
+    return result.stdout.strip()
 
 
 def enabled(unit):
@@ -46,9 +56,12 @@ def enabled(unit):
 
 
 @contextmanager
-def rollback(paths, services):
+def rollback(paths, services, apt_state=None):
     """Restore only this component's files and service states after a failure."""
     before = {unit: (active(unit), enabled(unit)) for unit in services}
+    if apt_state is not None:
+        apt_state.update({unit: {'active': active(unit), 'enabled': unit_state(unit), 'masks': []}
+                          for unit in APT_UNITS})
     with tempfile.TemporaryDirectory(prefix='lite-security-') as directory:
         saved = Path(directory)
         for index, path in enumerate(paths):
@@ -65,9 +78,37 @@ def rollback(paths, services):
                     if backup.exists() or backup.is_symlink():
                         path.parent.mkdir(parents=True, exist_ok=True)
                         run('cp', '-a', '--', backup, path)
+                    if apt_state is not None:
+                        if backup.is_symlink():
+                            if not path.is_symlink() or os.readlink(path) != os.readlink(backup):
+                                raise RuntimeError(f'{path} symlink rollback not verified')
+                        elif backup.exists():
+                            if not path.is_file() or path.read_bytes() != backup.read_bytes():
+                                raise RuntimeError(f'{path} file rollback not verified')
+                        elif path.exists() or path.is_symlink():
+                            raise RuntimeError(f'{path} should be absent after rollback')
                 except Exception as error:
                     errors.append(f'{path}: {error}')
             for unit, (was_active, was_enabled) in before.items():
+                if apt_state is not None:
+                    state = apt_state[unit]
+                    underlying = state.get('underlying', state['enabled'])
+                    if underlying in APT_MASKS:
+                        continue
+                    try:
+                        if underlying == 'enabled':
+                            systemctl('enable', unit)
+                        elif underlying == 'enabled-runtime':
+                            systemctl('disable', unit)
+                            systemctl('enable', '--runtime', unit)
+                        elif underlying == 'disabled':
+                            systemctl('disable', unit)
+                        systemctl('start' if state['active'] else 'stop', unit)
+                        if unit_state(unit) != underlying or active(unit) != state['active']:
+                            raise RuntimeError(f'{unit} timer state not restored')
+                    except Exception as error:
+                        errors.append(f'{unit}: {error}')
+                    continue
                 try:
                     if subprocess.run(['systemctl', 'cat', unit], stdout=subprocess.DEVNULL,
                                       stderr=subprocess.DEVNULL).returncode == 0:
@@ -75,6 +116,25 @@ def rollback(paths, services):
                         systemctl('restart' if was_active else 'stop', unit)
                 except Exception as error:
                     errors.append(f'{unit}: {error}')
+            if apt_state is not None:
+                for unit, state in apt_state.items():
+                    for mask in reversed(state['masks']):
+                        try:
+                            systemctl('mask', *APT_MASKS[mask], unit)
+                        except Exception as error:
+                            errors.append(f'{unit} restore {mask}: {error}')
+                    if state['masks']:
+                        try:
+                            restored = unit_state(unit)
+                            if restored != state['masks'][0]:
+                                raise RuntimeError(f'{unit} mask expected {state["masks"][0]}, got {restored}')
+                            for mask in state['masks']:
+                                directory = '/run/systemd/system' if mask == 'masked-runtime' else '/etc/systemd/system'
+                                path = Path(directory) / unit
+                                if not path.is_symlink() or os.readlink(path) != '/dev/null':
+                                    raise RuntimeError(f'{unit} {mask} link not restored at {path}')
+                        except Exception as error:
+                            errors.append(str(error))
             if errors:
                 raise RuntimeError(f'{original}; rollback failed: {"; ".join(errors)}') from original
             raise RuntimeError(f'{original}; previous files and service states restored') from original
@@ -116,13 +176,21 @@ def configure_apt(apt):
     info = dict((key, value.strip('"')) for line in Path('/etc/os-release').read_text().splitlines()
                 if '=' in line for key, value in [line.split('=', 1)])
     os_id, codename = info['ID'], info['VERSION_CODENAME']
-    timers = ('apt-daily.timer', 'apt-daily-upgrade.timer')
-    with rollback((APT_POLICY, APT_PIN), timers):
+    apt_state = {}
+    with rollback((APT_POLICY, APT_PIN), APT_TIMERS, apt_state):
         apt('install', '-y', '--no-install-recommends', 'unattended-upgrades')
+        for unit in APT_UNITS:
+            state = unit_state(unit)
+            for mask, flags in APT_MASKS.items():
+                if state == mask:
+                    apt_state.setdefault(unit, {'masks': []})['masks'].append(mask)
+                    systemctl('unmask', *flags, unit)
+                    state = unit_state(unit)
+            apt_state.setdefault(unit, {'masks': []})['underlying'] = state
         nginx = nginx_origin(run('apt-cache', 'policy', capture=True), os_id, codename)
         write(APT_POLICY, apt_config(os_id, nginx))
         write(APT_PIN, 'Package: nginx\nPin: origin nginx.org\nPin-Priority: 900\n')
-        for timer in timers:
+        for timer in APT_TIMERS:
             systemctl('enable', '--now', timer)
         settings = (('REBOOT', 'Unattended-Upgrade::Automatic-Reboot', 'true'),
                     ('USERS', 'Unattended-Upgrade::Automatic-Reboot-WithUsers', 'true'),
@@ -135,9 +203,14 @@ def configure_apt(apt):
         policy = run('apt-config', 'dump', capture=True)
         if 'origin=nginx,label=nginx,archive=stable' not in policy:
             raise RuntimeError('APT effective origin missing: origin=nginx,label=nginx,archive=stable')
-        for timer in timers:
-            if not active(timer) or not enabled(timer):
-                raise RuntimeError(f'{timer} is not active and enabled')
+        for timer in APT_TIMERS:
+            state = unit_state(timer)
+            if state != 'enabled' or not active(timer):
+                raise RuntimeError(f'{timer}: enable state {state}, active {active(timer)}')
+        for service in APT_SERVICES:
+            state = run('systemctl', 'show', service, '-p', 'LoadState', '--value', capture=True).strip()
+            if state != 'loaded':
+                raise RuntimeError(f'{service}: LoadState {state}')
 
 
 def ssh_settings(ssh_ports):

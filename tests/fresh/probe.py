@@ -528,6 +528,12 @@ def verify_security(reboot):
     for component, unit in units:
         run('systemctl', 'is-enabled', unit, scenario=f'{component} {unit} is-enabled')
         run('systemctl', 'is-active', unit, scenario=f'{component} {unit} is-active')
+    for timer in ('apt-daily.timer', 'apt-daily-upgrade.timer'):
+        if run('systemctl', 'is-enabled', timer, scenario=f'APT {timer} enabled').stdout.strip() != b'enabled':
+            raise ProbeFailure(f'APT {timer} expected enabled', inspect.currentframe().f_lineno, 1)
+    for service in ('apt-daily.service', 'apt-daily-upgrade.service', 'unattended-upgrades.service'):
+        if run('systemctl', 'show', service, '-p', 'LoadState', '--value', scenario=f'APT {service} LoadState').stdout.strip() != b'loaded':
+            raise ProbeFailure(f'APT {service} expected loaded', inspect.currentframe().f_lineno, 1)
     run('fail2ban-client', '-t', scenario='Fail2ban configuration')
     for key, expected in (('maxretry', b'5'), ('findtime', b'1800'), ('bantime', b'604800')):
         if run('fail2ban-client', 'get', 'sshd', key, scenario=f'Fail2ban sshd {key}').stdout.strip() != expected:
@@ -631,6 +637,55 @@ def verify_nginx_unattended_upgrade():
     print('Nginx unattended upgrade: PASS', flush=True)
 
 
+def verify_apt_mask_rollback():
+    sys.path.insert(0, '/usr/local/lib/xray-auto-lite')
+    import security
+    timers = security.APT_TIMERS
+    workers = security.APT_SERVICES
+    original_run = security.run
+    original = {path: path.read_bytes() for path in (security.APT_POLICY, security.APT_PIN)}
+    try:
+        run('systemctl', 'mask', workers[0])
+        run('systemctl', 'mask', '--runtime', workers[1])
+        for timer in timers:
+            run('systemctl', 'is-active', '--quiet', timer)
+        security.configure_apt(lambda *args: None)
+        for worker in workers:
+            assert run('systemctl', 'show', worker, '-p', 'LoadState', '--value').stdout.strip() == b'loaded'
+        run('systemctl', 'stop', *timers)
+        run('systemctl', 'disable', timers[1])
+        run('systemctl', 'enable', '--runtime', timers[1])
+        run('systemctl', 'mask', timers[0], workers[0])
+        run('systemctl', 'mask', '--runtime', *timers, workers[1])
+        def fail(*args, **kwargs):
+            if args[:2] == ('apt-config', 'shell'):
+                raise RuntimeError('controlled APT verification failure')
+            return original_run(*args, **kwargs)
+        security.run = fail
+        try:
+            security.configure_apt(lambda *args: None)
+        except RuntimeError as error:
+            assert 'controlled APT verification failure' in str(error) and 'rollback failed' not in str(error), str(error)
+        else:
+            raise AssertionError('controlled APT failure was not raised')
+        finally:
+            security.run = original_run
+        assert {path: path.read_bytes() for path in original} == original
+        for directory, masked in (('/etc', (timers[0], workers[0])), ('/run', (*timers, workers[1]))):
+            for unit in masked:
+                assert os.readlink(Path(directory, 'systemd/system', unit)) == '/dev/null'
+        assert Path('/run/systemd/system/timers.target.wants', timers[1]).is_symlink()
+        assert not Path('/etc/systemd/system/timers.target.wants', timers[1]).is_symlink()
+        for timer in timers:
+            assert run('systemctl', 'is-active', '--quiet', timer, check=False).returncode != 0
+    finally:
+        security.run = original_run
+        run('systemctl', 'unmask', *timers, *workers)
+        run('systemctl', 'unmask', '--runtime', *timers, *workers)
+        security.configure_apt(lambda *args: None)
+    print('APT mixed masks and rollback: PASS', flush=True)
+
+
 def verify_dns_tls_failure_rollback():
     sys.path.insert(0, '/usr/local/lib/xray-auto-lite')
     import security
@@ -701,6 +756,7 @@ def verify(profile, sha, mode, reboot):
         verify_reboot_routing(snapshot, roles)
         return
     if profile == 'both':
+        verify_apt_mask_rollback()
         verify_dns_tls_failure_rollback()
         verify_nginx_unattended_upgrade()
         for role in roles:

@@ -244,6 +244,12 @@ def main():
             require('python3 /root/lite/probe.py seed', 'foreign fixtures')
         else:
             require('test ! -e /etc/nginx/nginx.conf', 'clean Nginx precondition')
+        if profile == 'both':
+            require('systemctl stop apt-daily.timer apt-daily-upgrade.timer && '
+                    'systemctl mask apt-daily.timer apt-daily-upgrade.timer && '
+                    'test "$(systemctl is-enabled apt-daily.timer)" = masked && '
+                    'test "$(systemctl is-enabled apt-daily-upgrade.timer)" = masked',
+                    'HostUp APT timer masks')
         choice, names = {
             'reality': ('1', ['reality.lite.example']),
             'both': ('3', ['reality.lite.example', 'xhttp.lite.example']),

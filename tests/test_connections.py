@@ -303,6 +303,10 @@ print('followup received')
             def command(*args, **kwargs):
                 if args[:3] == ('fail2ban-client', 'get', 'sshd'):
                     result = {'maxretry': b'5', 'findtime': b'1800', 'bantime': b'604800'}[args[3]]
+                elif args[:2] == ('systemctl', 'is-enabled'):
+                    result = b'enabled'
+                elif args[:2] == ('systemctl', 'show'):
+                    result = b'loaded'
                 elif args == ('fail2ban-client', '-d'):
                     result = b'nftables-multiport 2222'
                 elif args == ('apt-config', 'dump'):
@@ -371,6 +375,10 @@ Unattended-Upgrade::Origins-Pattern { "origin=nginx,label=nginx,archive=stable";
                     raise RuntimeError('past effective settings')
                 if args[:3] == ('fail2ban-client', 'get', 'sshd'):
                     data = {'maxretry': b'5', 'findtime': b'1800', 'bantime': b'604800'}[args[3]]
+                elif args[:2] == ('systemctl', 'is-enabled'):
+                    data = b'enabled'
+                elif args[:2] == ('systemctl', 'show'):
+                    data = b'loaded'
                 elif args == ('fail2ban-client', '-d'):
                     data = b'nftables-multiport 2222'
                 else:
