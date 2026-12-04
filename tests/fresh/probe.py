@@ -1,5 +1,7 @@
 """Private acceptance probes, executed only inside the guest."""
 from contextlib import contextmanager
+from copy import deepcopy
+import inspect
 import hashlib
 import base64
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -35,8 +37,18 @@ FOREIGN = {
 FOREIGN_CERT = Path('/etc/letsencrypt/live/foreign-fixture/cert.pem')
 
 
-def run(*args, data=None, check=True, env=None):
-    return subprocess.run(args, input=data, capture_output=True, timeout=100, check=check, env=env)
+class ProbeFailure(RuntimeError):
+    def __init__(self, scenario, line, code):
+        self.scenario, self.line, self.code = scenario, line, code
+        super().__init__(f'{scenario} at probe.py:{line} (exit {code})')
+
+
+def run(*args, data=None, check=True, env=None, scenario=None):
+    result = subprocess.run(args, input=data, capture_output=True, timeout=100, check=False, env=env)
+    if check and result.returncode:
+        caller = inspect.currentframe().f_back
+        raise ProbeFailure(scenario or caller.f_code.co_name, caller.f_lineno, result.returncode)
+    return result
 
 
 def seed():
@@ -190,7 +202,15 @@ def subscriptions(uris, urls, state, roles):
         profiles = [profiles]
     clash = json.loads(data[2])
     assert len(profiles) == len(clash['proxies']) == len(roles)
-    return profiles, clash
+    return profiles, clash, data
+
+
+def imported_xray_profile(profile):
+    profile = deepcopy(profile)
+    stream = profile['outbounds'][0]['streamSettings']
+    if stream['network'] == 'xhttp':
+        stream['tlsSettings']['useSystemCA'] = True
+    return profile
 
 
 @contextmanager
@@ -200,10 +220,10 @@ def imported_client(binary, config, port):
         path.write_text(json.dumps(config))
         path.chmod(0o600)
         if binary == XRAY:
-            run(binary, 'run', '-test', '-config', str(path))
+            run(binary, 'run', '-test', '-config', str(path), scenario='imported Xray JSON validation')
             command = [binary, 'run', '-config', str(path)]
         else:
-            run(binary, '-t', '-d', directory, '-f', str(path))
+            run(binary, '-t', '-d', directory, '-f', str(path), scenario='imported Mihomo validation')
             command = [binary, '-d', directory, '-f', str(path)]
         process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
@@ -345,13 +365,14 @@ def transports(uris, roles, profiles, clash, state, urls):
         try:
             for role, uri in zip(roles, uris, strict=True):
                 with client(uri, role) as curl:
-                    assert hashlib.sha256(run(*curl).stdout).digest() == hashlib.sha256(payload).digest()
-                    assert run(*curl, '--data-binary', '@-', data=payload).stdout == hashlib.sha256(payload).hexdigest().encode()
+                    assert hashlib.sha256(run(*curl, scenario=f'{role.upper()} URI download').stdout).digest() == hashlib.sha256(payload).digest()
+                    assert run(*curl, '--data-binary', '@-', data=payload, scenario=f'{role.upper()} URI upload').stdout == hashlib.sha256(payload).hexdigest().encode()
                 with client(uri, role, wrong_uuid=True) as curl:
                     assert run(*curl, check=False).returncode != 0
             for profile in profiles:
-                with imported_client(XRAY, profile, 10808) as curl:
-                    assert hashlib.sha256(run(*curl).stdout).digest() == hashlib.sha256(payload).digest()
+                with imported_client(XRAY, imported_xray_profile(profile), 10808) as curl:
+                    role = 'XHTTP' if profile['outbounds'][0]['streamSettings']['network'] == 'xhttp' else 'REALITY'
+                    assert hashlib.sha256(run(*curl, scenario=f'imported Xray JSON {role} traffic').stdout).digest() == hashlib.sha256(payload).digest()
             if len(roles) == 2:
                 lifecycle(uris, urls, state, roles)
                 mihomo = '/root/lite/mihomo'
@@ -360,10 +381,18 @@ def transports(uris, roles, profiles, clash, state, urls):
                     selection['proxy-groups'] = [dict(clash['proxy-groups'][0], proxies=[node['name']] +
                         [name for name in clash['proxy-groups'][0]['proxies'] if name != node['name']])]
                     with imported_client(mihomo, selection, 7890) as curl:
-                        assert hashlib.sha256(run(*curl).stdout).digest() == hashlib.sha256(payload).digest()
+                        role = 'XHTTP' if node['network'] == 'xhttp' else 'REALITY'
+                        assert hashlib.sha256(run(*curl, scenario=f'imported Mihomo {role} traffic').stdout).digest() == hashlib.sha256(payload).digest()
         finally:
             server.shutdown()
             thread.join()
+
+
+def verify_saved_subscriptions(snapshot, state, roles):
+    saved = json.loads(snapshot.read_text())
+    assert saved['state'] == state
+    _, _, data = subscriptions(saved['uris'], saved['urls'], state, roles)
+    assert [base64.b64encode(payload).decode() for payload in data] == saved['payloads']
 
 
 def verify(profile, sha, mode, reboot):
@@ -410,15 +439,19 @@ def verify(profile, sha, mode, reboot):
         tls(state[role]['domain'], h2=role == 'xhttp')
     snapshot = Path('/root/lite/state-after-check.json')
     if reboot:
-        assert json.loads(snapshot.read_text()) == state
+        verify_saved_subscriptions(snapshot, state, roles)
         return
-    snapshot.write_text(json.dumps(state))
-    snapshot.chmod(0o600)
     # The client input comes exclusively from the manager output over SSH stdin.
     supplied = sys.stdin.read().splitlines()
     uris, urls = supplied[:len(roles)], supplied[len(roles):]
-    profiles, clash = subscriptions(uris, urls, state, roles)
+    profiles, clash, data = subscriptions(uris, urls, state, roles)
+    fd = os.open(snapshot, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'w') as output:
+        os.fchmod(output.fileno(), 0o600)
+        json.dump({'state': state, 'uris': uris, 'urls': urls,
+                   'payloads': [base64.b64encode(payload).decode() for payload in data]}, output)
     transports(uris, roles, profiles, clash, state, urls)
+    pid = run('systemctl', 'show', '-p', 'MainPID', '--value', UNIT).stdout.strip().decode()
     run('systemctl', 'kill', '--kill-who=main', '--signal=SIGKILL', UNIT)
     for _ in range(60):
         replacement = run('systemctl', 'show', '-p', 'MainPID', '--value', UNIT).stdout.strip().decode()
@@ -460,4 +493,8 @@ if __name__ == '__main__':
     if sys.argv[1] == 'seed':
         seed()
     else:
-        verify(sys.argv[2], sys.argv[3], sys.argv[4], reboot=sys.argv[1] == 'reboot')
+        try:
+            verify(sys.argv[2], sys.argv[3], sys.argv[4], reboot=sys.argv[1] == 'reboot')
+        except ProbeFailure as error:
+            print(f'LITE probe failure: scenario={error.scenario} line={error.line} exit={error.code}', file=sys.stderr)
+            sys.exit(1)

@@ -170,6 +170,10 @@ def require(command, phase, **kwargs):
     if result.returncode:
         # Keep raw output private. Report only fixed probe names / source lines.
         (WORK / 'probe.private.log').write_bytes(result.stdout + result.stderr)
+        details = re.search(rb'(?m)^LITE probe failure: scenario=([A-Za-z0-9 _-]+) line=([0-9]+) exit=([0-9]+)\r?$', result.stderr)
+        if details:
+            scenario, line, code = (item.decode('ascii') for item in details.groups())
+            raise RuntimeError(f'{phase}: {scenario} at probe.py:{line} (exit {code})')
         frames = re.findall(rb'File "/root/lite/probe.py", line ([0-9]+)', result.stderr)
         where = f' (probe.py:{frames[-1].decode()})' if frames else ''
         raise RuntimeError(f'{phase} failed{where} (exit {result.returncode})')

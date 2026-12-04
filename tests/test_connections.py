@@ -2,6 +2,7 @@
 import importlib.util
 from pathlib import Path
 import subprocess
+import tempfile
 import sys
 import unittest
 from urllib.parse import parse_qs, urlsplit
@@ -242,3 +243,58 @@ print('followup received')
                 self.assertTrue(folder1.exists())
                 self.assertEqual(original, {p.name: (p.read_bytes(), p.stat().st_ino) for p in folder2.iterdir()})
                 self.assertTrue(all(call.args[1:] == (0, 123) for call in chown.call_args_list))
+
+    def test_imported_xhttp_uses_system_ca_only_in_test_copy(self):
+        import copy
+        probe = fixture('probe')
+        xhttp = {'outbounds': [{'streamSettings': {'network': 'xhttp', 'security': 'tls',
+                  'tlsSettings': {'serverName': 'x.example.test', 'fingerprint': 'firefox'}}}]}
+        reality = {'outbounds': [{'streamSettings': {'network': 'tcp', 'security': 'reality',
+                    'realitySettings': {'serverName': 'r.example.test'}}}]}
+        original = copy.deepcopy(xhttp)
+        result = probe.imported_xray_profile(xhttp)
+        self.assertEqual(xhttp, original)
+        self.assertTrue(result['outbounds'][0]['streamSettings']['tlsSettings']['useSystemCA'])
+        self.assertNotIn('allowInsecure', result['outbounds'][0]['streamSettings']['tlsSettings'])
+        self.assertEqual(probe.imported_xray_profile(reality), reality)
+
+    def test_probe_failure_reports_safe_scenario_callsite_and_exit(self):
+        from unittest.mock import patch
+        probe = fixture('probe')
+        with patch.object(probe.subprocess, 'run', return_value=subprocess.CompletedProcess([], 56)):
+            with self.assertRaises(probe.ProbeFailure) as failure:
+                probe.run('secret-token', scenario='imported Xray JSON XHTTP traffic')
+        error = failure.exception
+        self.assertEqual(error.scenario, 'imported Xray JSON XHTTP traffic')
+        self.assertEqual(error.code, 56)
+        self.assertGreater(error.line, 0)
+        self.assertNotIn('secret-token', str(error))
+        self.assertIn(f'probe.py:{error.line}', str(error))
+        session = fixture('acceptance')
+        private = b'secret-token\nLITE probe failure: scenario=imported Xray JSON XHTTP traffic line=321 exit=56\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(session, 'WORK', Path(tmp)), \
+                 patch.object(session, 'ssh', return_value=subprocess.CompletedProcess([], 1, b'', private)):
+                with self.assertRaisesRegex(RuntimeError, r'imported Xray JSON XHTTP traffic at probe.py:321 \(exit 56\)') as reported:
+                    session.require('private', 'transport')
+                self.assertNotIn('secret-token', str(reported.exception))
+
+    def test_reboot_rechecks_saved_subscription_bytes(self):
+        import base64
+        import json
+        import tempfile
+        from unittest.mock import patch
+        probe = fixture('probe')
+        state = {'clients': [{'name': 'Default'}]}
+        payloads = [b'raw', b'json', b'clash']
+        saved = {'state': state, 'uris': ['uri'], 'urls': ['url'],
+                 'payloads': [base64.b64encode(item).decode() for item in payloads]}
+        with tempfile.TemporaryDirectory() as tmp:
+            snapshot = Path(tmp) / 'snapshot'
+            snapshot.write_text(json.dumps(saved))
+            with patch.object(probe, 'subscriptions', return_value=([], {}, payloads)) as retrieve:
+                probe.verify_saved_subscriptions(snapshot, state, ('xhttp',))
+                retrieve.assert_called_once_with(['uri'], ['url'], state, ('xhttp',))
+            with patch.object(probe, 'subscriptions', return_value=([], {}, [b'changed', *payloads[1:]])):
+                with self.assertRaises(AssertionError):
+                    probe.verify_saved_subscriptions(snapshot, state, ('xhttp',))
