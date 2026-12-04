@@ -170,6 +170,10 @@ def wait_ssh(vm, phase):
             reason = qemu_failure((WORK / f'{phase}.qemu.private.log').read_bytes())
             raise RuntimeError(f'QEMU {phase} exited with code {vm.returncode}: {reason}')
         if ssh('test "$(cat /proc/1/comm)" = systemd').returncode == 0:
+            diagnostic = ssh("systemd-analyze time; systemd-analyze blame | head -15")
+            for line in diagnostic.stdout.decode('ascii', 'ignore').splitlines():
+                if re.fullmatch(r'[A-Za-z0-9 ._@+()=/\-]+', line):
+                    print('Boot diagnostic: ' + line, flush=True)
             return
         time.sleep(1)
     serial = (WORK / f'{phase}.serial.private.log').read_bytes()
