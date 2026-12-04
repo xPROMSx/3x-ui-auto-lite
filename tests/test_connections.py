@@ -387,6 +387,26 @@ Unattended-Upgrade::Origins-Pattern { "origin=nginx,label=nginx,archive=stable";
                                     capture_output=True, text=True, env=env)
             self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_fresh_guest_removes_docker_periodic_override(self):
+        import os
+        script = (Path(__file__).parent / 'fresh/run.sh').read_text()
+        self.assertIn('etc/apt/apt.conf.d/docker-disable-periodic-update', script)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            parts = root / 'parts'
+            parts.mkdir()
+            (parts / '99zz-xray-auto-lite').write_text('APT::Periodic::Enable "1";\n')
+            docker_override = parts / 'docker-disable-periodic-update'
+            docker_override.write_text('APT::Periodic::Enable "0";\n')
+            master = root / 'apt.conf'
+            master.write_text(f'Dir::Etc::main "/dev/null";\nDir::Etc::parts "{parts}";\n')
+            env = {**os.environ, 'APT_CONFIG': str(master)}
+            def value():
+                return subprocess.check_output(['apt-config', 'shell', 'ENABLE', 'APT::Periodic::Enable'], env=env)
+            self.assertEqual(value().strip(), b"ENABLE='0'")
+            docker_override.unlink()
+            self.assertEqual(value().strip(), b"ENABLE='1'")
+
     def test_boot_timeout_reports_only_safe_ordering_cycle_evidence(self):
         from unittest.mock import patch
         acceptance = fixture('acceptance')
