@@ -74,9 +74,24 @@ def manager_session(args, initial, timeout):
         raise subprocess.TimeoutExpired(args, timeout, output=bytes(output))
 
 
-def boot():
-    log = (WORK / 'vm.private.log').open('ab')
-    with log:
+def qemu_failure(stderr):
+    # Publish categories from QEMU stderr, never guest serial output or raw paths.
+    reasons = {
+        b'Could not set up host forwarding rule': 'host forwarding setup failed',
+        b'Failed to get "write" lock': 'disk is still locked for writing',
+        b'Failed to get shared "write" lock': 'disk is still locked for writing',
+        b'failed to initialize kvm': 'KVM initialization failed',
+        b'Permission denied': 'permission denied',
+        b'No such file or directory': 'required file or device missing',
+        b'Cannot allocate memory': 'memory allocation failed',
+    }
+    return next((reason for marker, reason in reasons.items() if marker in stderr),
+                'unclassified QEMU error' if stderr else 'no QEMU stderr')
+
+
+def boot(phase):
+    with (WORK / f'{phase}.serial.private.log').open('wb') as serial, \
+         (WORK / f'{phase}.qemu.private.log').open('wb') as stderr:
         return subprocess.Popen(['qemu-system-x86_64', '-accel', 'kvm', '-cpu', 'host',
                                  '-m', '3072', '-smp', '2', '-nodefaults', '-no-reboot',
                                  '-display', 'none', '-serial', 'stdio', '-monitor', 'none',
@@ -85,14 +100,15 @@ def boot():
                                  '-device', 'virtio-net-pci,netdev=n0',
                                  '-kernel', str(WORK / 'kernel'), '-initrd', str(WORK / 'initrd'),
                                  '-append', 'root=/dev/vda rw rootfstype=ext4 console=ttyS0 net.ifnames=0'],
-                                stdout=log, stderr=log)
+                                stdout=serial, stderr=stderr)
 
 
-def wait_ssh(vm):
+def wait_ssh(vm, phase):
     deadline = time.monotonic() + 180
     while time.monotonic() < deadline:
         if vm.poll() is not None:
-            raise RuntimeError(f'KVM guest exited during boot ({vm.returncode})')
+            reason = qemu_failure((WORK / f'{phase}.qemu.private.log').read_bytes())
+            raise RuntimeError(f'QEMU {phase} exited with code {vm.returncode}: {reason}')
         if ssh('test "$(cat /proc/1/comm)" = systemd').returncode == 0:
             return
         time.sleep(1)
@@ -146,10 +162,10 @@ def main():
     global WORK
     WORK, sha, profile = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
     mode = sys.argv[4] if len(sys.argv) > 4 else 'compatibility'
-    vm = boot()
+    vm = boot('initial boot')
     try:
         with duration('VM boot'):
-            wait_ssh(vm)
+            wait_ssh(vm, 'initial boot')
         require('update-ca-certificates', 'guest ACME trust setup')
         if mode == 'compatibility':
             require('python3 /root/lite/probe.py seed', 'foreign fixtures')
@@ -186,8 +202,8 @@ def main():
         with duration('Reboot'):
             ssh('systemctl poweroff')
             vm.wait(timeout=45)
-            vm = boot()
-            wait_ssh(vm)
+            vm = boot('cold boot')
+            wait_ssh(vm, 'cold boot')
         with duration('Post-reboot checks'):
             require(f'python3 /root/lite/probe.py reboot {profile} {sha} {mode}', 'reboot and saved service state', timeout=180)
     finally:

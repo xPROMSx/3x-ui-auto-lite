@@ -105,3 +105,11 @@ print('followup received')
             session.manager_session([sys.executable, '-c', child], b'install\n', timeout=0.8)
         self.assertIn(b'fixture-secret', failure.exception.stdout)
         self.assertEqual(session.timeout_stage(failure.exception.stdout), 'APT install')
+
+    def test_qemu_failure_categorizes_stderr_without_printing_private_data(self):
+        diagnose = fixture('acceptance').qemu_failure
+        self.assertEqual(diagnose(b'Could not set up host forwarding rule: private details'),
+                         'host forwarding setup failed')
+        self.assertEqual(diagnose(b'Failed to get "write" lock: /tmp/private'),
+                         'disk is still locked for writing')
+        self.assertEqual(diagnose(b'unrecognized private message'), 'unclassified QEMU error')
