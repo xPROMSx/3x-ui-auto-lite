@@ -3,10 +3,12 @@ import importlib.util
 import json
 from pathlib import Path
 import tempfile
+import sys
 import unittest
 from unittest.mock import patch
 
 MODULE = Path(__file__).resolve().parents[1] / 'assets/lite/config.py'
+sys.path.insert(0, str(MODULE.parent))
 spec = importlib.util.spec_from_file_location('lite_config', MODULE)
 config = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(config)
@@ -20,6 +22,9 @@ class LiteConfig(unittest.TestCase):
             with self.subTest(roles=list(roles)), patch.object(config.subprocess, 'check_output', return_value=key_output) as run:
                 state = config.new_state('a' * 40, roles, '/usr/local/bin/xray')
                 self.assertEqual(state['source_sha'], 'a' * 40)
+                self.assertEqual(state['clients'][0]['name'], 'Default')
+                self.assertTrue(state['clients'][0]['enabled'])
+                self.assertRegex(state['clients'][0]['subscription_token'], r'^[0-9a-f]{48}$')
                 self.assertEqual(set(roles), set(state) & {'reality', 'xhttp'})
                 self.assertEqual(run.call_count, int('reality' in roles))
                 if 'reality' in roles:
@@ -57,6 +62,9 @@ class LiteConfig(unittest.TestCase):
         self.assertIn('listen 127.0.0.1:9443 ssl proxy_protocol;', http)
         self.assertIn('location ^~ /.well-known/acme-challenge/', http)
         self.assertIn('error_page 404 /404.html;', http)
+        self.assertEqual(http.count('alias /var/www/xray-auto-lite-subscriptions/;'), 1)
+        self.assertEqual(http.count('location ^~ /sub/ {'), 3)
+        self.assertEqual(http.count('return 404;'), 2)
         self.assertIn('absolute_redirect off;', http)
         bootstrap = config.nginx_http(state, ipv6=False, tls=False)
         self.assertNotIn('ssl_certificate', bootstrap)
@@ -77,7 +85,7 @@ class LiteConfig(unittest.TestCase):
         for roles in ({'reality': reality}, {'xhttp': xhttp},
                       {'reality': reality, 'xhttp': xhttp}):
             with self.subTest(roles=list(roles)):
-                result = config.xray_config({'client': {'uuid': client}, **roles})
+                result = config.xray_config({'clients': [{'uuid': client, 'enabled': True}], **roles})
                 self.assertEqual(len(result['inbounds']), len(roles))
                 for inbound in result['inbounds']:
                     self.assertEqual(inbound['settings']['clients'][0]['id'], client)
@@ -97,3 +105,14 @@ class LiteConfig(unittest.TestCase):
                 rules = result['routing']['rules']
                 self.assertTrue(any('geoip:private' in rule.get('ip', []) for rule in rules))
                 self.assertTrue(any('bittorrent' in rule.get('protocol', []) for rule in rules))
+
+    def test_active_clients_and_empty_inbounds(self):
+        reality = {'domain': 'r.example.org', 'private_key': 'private', 'short_id': 'aa'}
+        xhttp = {'domain': 'x.example.org', 'path': '/x/'}
+        state = {'clients': [{'uuid': 'one', 'enabled': True}, {'uuid': 'two', 'enabled': False}],
+                 'reality': reality, 'xhttp': xhttp}
+        for inbound in config.xray_config(state)['inbounds']:
+            self.assertEqual([x['id'] for x in inbound['settings']['clients']], ['one'])
+        state['clients'][0]['enabled'] = False
+        for inbound in config.xray_config(state)['inbounds']:
+            self.assertEqual(inbound['settings']['clients'], [])

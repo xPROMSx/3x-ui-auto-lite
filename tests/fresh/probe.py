@@ -1,9 +1,14 @@
 """Private acceptance probes, executed only inside the guest."""
 from contextlib import contextmanager
 import hashlib
+import base64
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import pwd
+import pty
+import re
+import select
 from pathlib import Path
 import socket
 import ssl
@@ -13,7 +18,9 @@ import tempfile
 import threading
 import time
 import uuid
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlsplit, urlunsplit
+from urllib.request import build_opener, ProxyHandler
+from urllib.error import HTTPError
 
 STATE = Path('/etc/xray-auto-lite/state.json')
 XRAY = '/usr/local/lib/xray-auto-lite/xray'
@@ -147,7 +154,169 @@ def client(uri, role, wrong_uuid=False):
             process.wait(timeout=10)
 
 
-def transports(uris, roles):
+def subscriptions(uris, urls, state, roles):
+    opener = build_opener(ProxyHandler({}))
+    selected = state['xhttp']['domain'] if 'xhttp' in state else state['reality']['domain']
+    expected_types = ('text/plain', 'application/json', 'application/yaml')
+    data = []
+    for url, expected_type in zip(urls, expected_types, strict=True):
+        parsed = urlsplit(url)
+        assert parsed.scheme == 'https' and parsed.hostname == selected
+        with opener.open(url, timeout=10) as response:
+            assert response.status == 200
+            assert response.headers.get_content_type() == expected_type
+            assert response.headers['Cache-Control'] == 'no-store'
+            data.append(response.read())
+        http_url = urlunsplit(('http', parsed.netloc, parsed.path, '', ''))
+        try:
+            opener.open(http_url, timeout=10)
+        except HTTPError as error:
+            assert error.code == 404
+        else:
+            raise AssertionError('HTTP subscription was accessible')
+        if len(roles) == 2:
+            other = state['reality']['domain']
+            other_url = urlunsplit(('https', other, parsed.path, '', ''))
+            try:
+                opener.open(other_url, timeout=10)
+            except HTTPError as error:
+                assert error.code == 404
+            else:
+                raise AssertionError('Subscription accessible on other hostname')
+    assert base64.b64decode(data[0]).decode().splitlines() == uris
+    profiles = json.loads(data[1])
+    assert isinstance(profiles, list) == (len(roles) == 2)
+    if isinstance(profiles, dict):
+        profiles = [profiles]
+    clash = json.loads(data[2])
+    assert len(profiles) == len(clash['proxies']) == len(roles)
+    return profiles, clash
+
+
+@contextmanager
+def imported_client(binary, config, port):
+    with tempfile.TemporaryDirectory(prefix='lite-import-') as directory:
+        path = Path(directory) / 'config.json'
+        path.write_text(json.dumps(config))
+        path.chmod(0o600)
+        if binary == XRAY:
+            run(binary, 'run', '-test', '-config', str(path))
+            command = [binary, 'run', '-config', str(path)]
+        else:
+            run(binary, '-t', '-d', directory, '-f', str(path))
+            command = [binary, '-d', directory, '-f', str(path)]
+        process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            for _ in range(50):
+                if process.poll() is not None:
+                    raise RuntimeError('Imported client exited')
+                try:
+                    with socket.create_connection(('127.0.0.1', port), timeout=1):
+                        break
+                except ConnectionRefusedError:
+                    time.sleep(.1)
+            else:
+                raise RuntimeError('Imported client did not start')
+            yield ('curl', '-fsS', '--max-time', '12', '--noproxy', '',
+                   '--proxy', f'socks5h://127.0.0.1:{port}', f'http://{FIXTURE_IP}:18081/')
+        finally:
+            process.terminate()
+            process.wait(timeout=10)
+
+
+def lifecycle(default_uris, default_urls, before, roles):
+    master, slave = pty.openpty()
+    process = subprocess.Popen(['/usr/local/sbin/xray-auto-lite'], stdin=slave, stdout=slave, stderr=slave,
+                               env={**os.environ, 'NO_COLOR': '1'})
+    os.close(slave)
+    def until(marker):
+        data = bytearray()
+        deadline = time.monotonic() + 40
+        while marker not in data and time.monotonic() < deadline:
+            if select.select([master], [], [], 1)[0]:
+                try:
+                    data.extend(os.read(master, 65536))
+                except OSError:
+                    break
+        if marker not in data:
+            raise RuntimeError('Client manager did not reach expected prompt')
+        return bytes(data)
+    def send(value):
+        os.write(master, value.encode() + b'\n')
+    def menu():
+        return until(b'Select an option: ')
+    def choose(action, number):
+        send(action)
+        until(b'Client number (0: back): ')
+        send(str(number))
+    def status(url, wanted):
+        opener = build_opener(ProxyHandler({}))
+        try:
+            with opener.open(url, timeout=10) as response:
+                code = response.status
+        except HTTPError as error:
+            code = error.code
+        assert code == wanted
+    def traffic(values, allowed):
+        for role, uri in zip(roles, values, strict=True):
+            with client(uri, role) as curl:
+                result = run(*curl[:-1], f'http://{FIXTURE_IP}:18081/short', check=False)
+                assert (result.returncode == 0 and result.stdout == b'ok') == allowed
+    try:
+        until(b'Select / ')
+        send('1')
+        menu()
+        send('2')
+        menu()
+        send('2')
+        until(b'Client name: ')
+        send('Additional')
+        output = until(b'QR number (0: back): ')
+        uris = [item.decode() for item in re.findall(rb'vless://[^\s]+', output)]
+        urls = [item.decode() for item in re.findall(rb'https://[^\s]+/sub/[0-9a-f]{48}/(?:raw\.txt|xray\.json|clash\.yaml)', output)]
+        assert len(uris) == 2 and len(urls) == 3
+        send('0')
+        menu()
+        traffic(uris, True)
+        traffic(default_uris, True)
+        for url in urls: status(url, 200)
+        choose('5', 2)
+        menu()
+        traffic(uris, False)
+        for url in urls: status(url, 404)
+        choose('4', 2)
+        menu()
+        traffic(uris, True)
+        for url in urls: status(url, 200)
+        choose('6', 2)
+        until(b'[y/N]: ')
+        send('y')
+        menu()
+        traffic(uris, False)
+        for url in urls: status(url, 404)
+        choose('5', 1)
+        menu()
+        traffic(default_uris, False)
+        for url in default_urls: status(url, 404)
+        choose('4', 1)
+        menu()
+        traffic(default_uris, True)
+        for url in default_urls: status(url, 200)
+        after = json.loads(STATE.read_text())
+        assert after == before
+        send('0')
+        menu()
+        send('0')
+        process.wait(timeout=10)
+        assert process.returncode == 0
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            process.wait(timeout=10)
+        os.close(master)
+
+
+def transports(uris, roles, profiles, clash, state, urls):
     payload = os.urandom(2 * 1024 * 1024)
 
     class Origin(BaseHTTPRequestHandler):
@@ -161,7 +330,7 @@ def transports(uris, roles):
             self.wfile.write(content)
 
         def do_GET(self):
-            self.respond(payload)
+            self.respond(b'ok' if self.path == '/short' else payload)
 
         def do_POST(self):
             uploaded = self.rfile.read(int(self.headers['Content-Length']))
@@ -180,6 +349,18 @@ def transports(uris, roles):
                     assert run(*curl, '--data-binary', '@-', data=payload).stdout == hashlib.sha256(payload).hexdigest().encode()
                 with client(uri, role, wrong_uuid=True) as curl:
                     assert run(*curl, check=False).returncode != 0
+            for profile in profiles:
+                with imported_client(XRAY, profile, 10808) as curl:
+                    assert hashlib.sha256(run(*curl).stdout).digest() == hashlib.sha256(payload).digest()
+            if len(roles) == 2:
+                lifecycle(uris, urls, state, roles)
+                mihomo = '/root/lite/mihomo'
+                for node in clash['proxies']:
+                    selection = dict(clash)
+                    selection['proxy-groups'] = [dict(clash['proxy-groups'][0], proxies=[node['name']] +
+                        [name for name in clash['proxy-groups'][0]['proxies'] if name != node['name']])]
+                    with imported_client(mihomo, selection, 7890) as curl:
+                        assert hashlib.sha256(run(*curl).stdout).digest() == hashlib.sha256(payload).digest()
         finally:
             server.shutdown()
             thread.join()
@@ -202,6 +383,17 @@ def verify(profile, sha, mode, reboot):
             assert Path(name).read_text() == value
         assert hashlib.sha256(FOREIGN_CERT.read_bytes()).hexdigest() == FOREIGN_CERT.with_suffix('.sha256').read_text()
     assert run('runuser', '-u', 'nginx', '--', 'test', '!', '-r', '/etc/xray-auto-lite-runtime/config.json').returncode == 0
+    assert run('runuser', '-u', 'nginx', '--', 'test', '!', '-r', str(STATE)).returncode == 0
+    subroot = Path('/var/www/xray-auto-lite-subscriptions')
+    nginx_gid = pwd.getpwnam('nginx').pw_gid
+    assert subroot.stat().st_uid == 0 and subroot.stat().st_gid == nginx_gid
+    assert subroot.stat().st_mode & 0o777 == 0o750
+    for client_entry in state['clients']:
+        folder = subroot / client_entry['subscription_token']
+        assert folder.stat().st_uid == 0 and folder.stat().st_gid == nginx_gid
+        assert folder.stat().st_mode & 0o777 == 0o750
+        assert all(item.stat().st_uid == 0 and item.stat().st_gid == nginx_gid and
+                   item.stat().st_mode & 0o777 == 0o640 for item in folder.iterdir())
     pid = run('systemctl', 'show', '-p', 'MainPID', '--value', UNIT).stdout.strip().decode()
     assert Path('/proc', pid).stat().st_uid != 0
     if 'xhttp' in roles:
@@ -216,10 +408,17 @@ def verify(profile, sha, mode, reboot):
     for role in roles:
         cover(state[role]['domain'], role)
         tls(state[role]['domain'], h2=role == 'xhttp')
+    snapshot = Path('/root/lite/state-after-check.json')
     if reboot:
+        assert json.loads(snapshot.read_text()) == state
         return
+    snapshot.write_text(json.dumps(state))
+    snapshot.chmod(0o600)
     # The client input comes exclusively from the manager output over SSH stdin.
-    transports(sys.stdin.read().splitlines(), roles)
+    supplied = sys.stdin.read().splitlines()
+    uris, urls = supplied[:len(roles)], supplied[len(roles):]
+    profiles, clash = subscriptions(uris, urls, state, roles)
+    transports(uris, roles, profiles, clash, state, urls)
     run('systemctl', 'kill', '--kill-who=main', '--signal=SIGKILL', UNIT)
     for _ in range(60):
         replacement = run('systemctl', 'show', '-p', 'MainPID', '--value', UNIT).stdout.strip().decode()

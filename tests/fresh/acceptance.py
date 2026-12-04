@@ -40,7 +40,7 @@ def duration(phase):
 
 def manager_session(args, initial, timeout):
     output = bytearray()
-    sent_followup = False
+    followup = 0
     deadline = time.monotonic() + timeout
     with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT) as proc, DefaultSelector() as reader:
@@ -56,11 +56,30 @@ def manager_session(args, initial, timeout):
                     proc.wait(timeout=max(0, deadline - time.monotonic()))
                     return subprocess.CompletedProcess(args, proc.returncode, bytes(output))
                 output.extend(chunk)
-                if not sent_followup and len(MAIN_MENU.findall(output)) >= 2:
-                    # Only give the next action to the menu after it has returned.
-                    sent_followup = True
-                    proc.stdin.write(b'2\n0\n')
+                if followup == 0 and len(MAIN_MENU.findall(output)) >= 2:
+                    proc.stdin.write(b'2\n')
                     proc.stdin.flush()
+                    followup = 1
+                elif followup == 1 and b'CLIENT MANAGEMENT' in output and output.count(b'Select an option: ') >= 3:
+                    proc.stdin.write(b'3\n')
+                    proc.stdin.flush()
+                    followup = 2
+                elif followup == 2 and b'Client number (0: back):' in output:
+                    proc.stdin.write(b'1\n')
+                    proc.stdin.flush()
+                    followup = 3
+                elif followup == 3 and b'QR number (0: back):' in output:
+                    proc.stdin.write(b'0\n')
+                    proc.stdin.flush()
+                    followup = 4
+                elif followup == 4 and output.count(b'CLIENT MANAGEMENT') >= 2 and output.count(b'Select an option: ') >= 4:
+                    proc.stdin.write(b'0\n')
+                    proc.stdin.flush()
+                    followup = 5
+                elif followup == 5 and len(MAIN_MENU.findall(output)) >= 3:
+                    proc.stdin.write(b'0\n')
+                    proc.stdin.flush()
+                    followup = 6
         except subprocess.TimeoutExpired:
             pass
         except BrokenPipeError:
@@ -222,10 +241,13 @@ def main():
             suffix = ', '.join(item.decode() for item in outcome)
             raise RuntimeError(f'interactive installer: {installer_failure(output)} (SSH exit {result.returncode})'
                                + (f'; Xray {suffix}' if suffix else ''))
+        urls = re.findall(rb'https://[^\s]+/sub/[0-9a-f]{48}/(?:raw\.txt|xray\.json|clash\.yaml)', output)
+        if len(urls) != 6 or urls[:3] != urls[3:]:
+            raise RuntimeError('interactive installer: subscription URLs missing or changed')
         print('interactive installer: PASS', flush=True)
         with duration('Checks'):
             require(f'python3 /root/lite/probe.py verify {profile} {sha} {mode}', 'TLS, firewall, transports and renewal',
-                    timeout=360, input=b'\n'.join(links[:len(names)]) + b'\n')
+                    timeout=360, input=b'\n'.join(links[:len(names)] + urls[:3]) + b'\n')
         with duration('Reboot'):
             ssh('systemctl poweroff')
             vm.wait(timeout=45)

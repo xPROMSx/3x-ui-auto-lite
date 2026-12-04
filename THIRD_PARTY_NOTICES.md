@@ -16,6 +16,10 @@ The project builds upon earlier work. Previous authors retain their copyrights a
 
 The inherited snapshot's `assets/diagnostics/librespeed/speedtest.js` and `speedtest_worker.js` components originate from [LibreSpeed](https://github.com/librespeed/speedtest), by Federico Dossena. Their existing headers identify GNU LGPLv3. These files are no longer in the active LITE tree; the historical files retain that license and attribution; see [LGPLv3](LICENSES/LGPL-3.0.txt) and the accompanying [GPLv3](LICENSE) license texts.
 
+### Client export design references
+
+The client export generator supplied for LITE was developed using the client profile approaches in [Shark-vil/xray_easy_install_script](https://github.com/Shark-vil/xray_easy_install_script/tree/7cf2252e80b8ce93a62e1036993fa04ea937c539/pyengine) (Apache-2.0) and [MHSanaei/3x-ui](https://github.com/MHSanaei/3x-ui/tree/0ed4e0355cf1fe94a396d60cb637745a2ded28ec/internal/sub) (GPL-3.0). The static Nginx subscription design also references [mack-a/v2ray-agent](https://github.com/mack-a/v2ray-agent/tree/7a06ac78e8ec251a12462c4ba841df25f0adce33) (AGPL-3.0); no v2ray-agent code was copied. The hosted integration test obtains [Mihomo](https://github.com/MetaCubeX/mihomo) separately; it retains its upstream license.
+
 ### Separately Obtained Software
 
 The inherited snapshot obtains the official [3x-ui](https://github.com/MHSanaei/3x-ui) panel separately and retains its GNU GPLv3 license. Other separately obtained software, including Xray, nginx, AdGuard Home, Certbot and system packages, retains its respective upstream licenses. None is relicensed by xPROMSx through this repository. The approved target removes the panel and obtains Xray-core directly; inherited source notices remain applicable.

@@ -1,11 +1,13 @@
 """Generate Xray's runtime configuration from LITE's private state."""
 import hashlib
 import json
-import os
 import re
 import secrets
 import subprocess
 import uuid
+
+from connections import SUBSCRIPTION_PREFIX, SUBSCRIPTION_ROOT, subscription_role
+from runtime import write
 
 
 def valid_hostname(value):
@@ -26,7 +28,8 @@ def new_state(source_sha, domains, xray):
     if len(set(normalized.values())) != len(normalized):
         raise ValueError('REALITY and XHTTP hostnames must differ')
     state = {'identity': 'xray-auto-lite', 'source_sha': source_sha,
-             'profile': '+'.join(normalized), 'client': {'uuid': str(uuid.uuid4())}}
+             'profile': '+'.join(normalized), 'clients': [{'name': 'Default',
+             'uuid': str(uuid.uuid4()), 'enabled': True, 'subscription_token': secrets.token_hex(24)}]}
     if 'reality' in normalized:
         output = subprocess.check_output([xray, 'x25519'], text=True)
         private = re.search(r'^PrivateKey:\s*(\S+)$', output, re.M)
@@ -41,11 +44,7 @@ def new_state(source_sha, domains, xray):
 
 
 def save_state(path, state):
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, 'w', encoding='utf-8') as output:
-        os.fchmod(output.fileno(), 0o600)
-        json.dump(state, output, indent=2)
-        output.write('\n')
+    write(path, json.dumps(state, indent=2) + '\n', 0o600)
 
 
 def certificate_name(domain):
@@ -87,6 +86,8 @@ def nginx_http(state, ipv6, tls):
             lines += ['    listen [::]:80;']
         lines += [f'    server_name {domain};', '    location ^~ /.well-known/acme-challenge/ {',
                   '        root /var/www/xray-auto-lite-acme;', '        try_files $uri =404;', '    }',
+                  f'    location ^~ {SUBSCRIPTION_PREFIX} {{', '        access_log off;',
+                  '        error_log /dev/null;', '        return 404;', '    }',
                   '    location / { return 301 https://$host$request_uri; }', '}']
         if not tls:
             continue
@@ -99,6 +100,14 @@ def nginx_http(state, ipv6, tls):
                   f'    root /var/www/xray-auto-lite/{role};', '    index index.html;',
                   '    absolute_redirect off;', '    access_log off;', '    error_log /dev/null;',
                   '    error_page 404 /404.html;']
+        if role == subscription_role(state):
+            lines += [f'    location ^~ {SUBSCRIPTION_PREFIX} {{',
+                      f'        alias {SUBSCRIPTION_ROOT}/;', '        autoindex off;',
+                      '        access_log off;', '        error_log /dev/null;',
+                      '        types {', '            text/plain txt;', '            application/json json;',
+                      '            application/yaml yaml;', '        }',
+                      '        default_type application/octet-stream;',
+                      '        add_header Cache-Control "no-store" always;', '    }']
         if role == 'xhttp':
             lines += [f"    location ^~ {data['path']} {{", '        proxy_http_version 2;',
                       '        proxy_set_header Host $host;', '        proxy_set_header X-Real-IP $remote_addr;',
@@ -112,13 +121,13 @@ def nginx_http(state, ipv6, tls):
 
 
 def xray_config(state):
-    uuid = state['client']['uuid']
+    active_ids = [client['uuid'] for client in state['clients'] if client['enabled']]
     inbounds = []
     if 'reality' in state:
         reality = state['reality']
         inbounds.append({
             'tag': 'reality', 'listen': '127.0.0.1', 'port': 8443, 'protocol': 'vless',
-            'settings': {'decryption': 'none', 'clients': [{'id': uuid, 'flow': 'xtls-rprx-vision'}]},
+            'settings': {'decryption': 'none', 'clients': [{'id': uid, 'flow': 'xtls-rprx-vision'} for uid in active_ids]},
             'streamSettings': {
                 'network': 'tcp', 'security': 'reality',
                 'tcpSettings': {'acceptProxyProtocol': True, 'header': {'type': 'none'}},
@@ -132,7 +141,7 @@ def xray_config(state):
         xhttp = state['xhttp']
         inbounds.append({
             'tag': 'xhttp', 'listen': '/run/xray-auto-lite-socket/xhttp.sock,0660', 'port': 0,
-            'protocol': 'vless', 'settings': {'decryption': 'none', 'clients': [{'id': uuid}]},
+            'protocol': 'vless', 'settings': {'decryption': 'none', 'clients': [{'id': uid} for uid in active_ids]},
             'streamSettings': {'network': 'xhttp', 'security': 'none',
                                'xhttpSettings': {'path': xhttp['path'], 'mode': 'stream-up'},
                                'sockopt': {'trustedXForwardedFor': ['X-Forwarded-For']}},

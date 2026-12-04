@@ -7,6 +7,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'assets/lite'))
 import install
+import runtime as lite_runtime
 
 
 class InstallFailures(unittest.TestCase):
@@ -56,7 +57,7 @@ class InstallFailures(unittest.TestCase):
                     raise RuntimeError('ACME HTTP-01 failed')
                 return real_run(*args, **kwargs)
 
-            with patch.object(install, 'active', return_value=True), patch.object(install, 'systemctl') as systemctl, \
+            with patch.object(lite_runtime, 'active', return_value=True), patch.object(lite_runtime, 'systemctl') as systemctl, \
                  patch.object(install.subprocess, 'run') as proc, \
                  patch.object(install, 'run', side_effect=command):
                 def hostless(*args, **kwargs):
@@ -159,9 +160,9 @@ class InstallFailures(unittest.TestCase):
                     if action == 'enable':
                         enabled = True
 
-                with patch.object(install, 'UNIT', unit), patch.object(install, 'SOCKET_DIR', uds, create=True), \
-                     patch.object(install, 'active', side_effect=lambda name: name == install.SERVICE and live), \
-                     patch.object(install, 'systemctl', side_effect=systemctl), \
+                with patch.object(lite_runtime, 'UNIT', unit), patch.object(lite_runtime, 'SOCKET_DIR', uds, create=True), \
+                     patch.object(lite_runtime, 'active', side_effect=lambda name: name == install.SERVICE and live), \
+                     patch.object(lite_runtime, 'systemctl', side_effect=systemctl), \
                      patch.object(install.subprocess, 'run', side_effect=command):
                     with self.assertRaisesRegex(RuntimeError, 'TLS rejected'):
                         with install.applying(stage, [unit, runtime]):
@@ -198,9 +199,9 @@ class InstallFailures(unittest.TestCase):
                 if action == 'disable':
                     raise RuntimeError('cannot remove enablement')
 
-            with patch.object(install, 'UNIT', unit), patch.object(install, 'SOCKET_DIR', stage / 'uds'), \
-                 patch.object(install, 'active', return_value=False), \
-                 patch.object(install, 'systemctl', side_effect=systemctl), \
+            with patch.object(lite_runtime, 'UNIT', unit), patch.object(lite_runtime, 'SOCKET_DIR', stage / 'uds'), \
+                 patch.object(lite_runtime, 'active', return_value=False), \
+                 patch.object(lite_runtime, 'systemctl', side_effect=systemctl), \
                  patch.object(install.subprocess, 'run', return_value=install.subprocess.CompletedProcess([], 1)), \
                  redirect_stderr(stderr):
                 with self.assertRaisesRegex(RuntimeError, 'TLS original error'):
@@ -241,3 +242,40 @@ class InstallFailures(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'webroot prepared'):
                 install.install(source, 'a' * 40, {'xhttp': 'x.example.test'}, 'en', root)
             self.assertTrue(webroot.is_dir())
+
+    def test_client_failure_restores_runtime_state_and_subscriptions(self):
+        import clients
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runtime_dir, state_dir, subs = (root / name for name in ('runtime', 'state', 'subscriptions'))
+            for path in (runtime_dir, state_dir, subs):
+                path.mkdir()
+            runtime_file = runtime_dir / 'config.json'
+            state_file = state_dir / 'state.json'
+            runtime_file.write_text('old runtime')
+            state_file.write_text('old state')
+            (subs / 'old').write_text('old subscription')
+            state = {'clients': [{'name': 'Client', 'uuid': 'a', 'enabled': True,
+                                  'subscription_token': 'a' * 48}],
+                     'xhttp': {'domain': 'x.example.test', 'path': '/endpoint/'}}
+            real_run = lite_runtime.subprocess.run
+            def command(args, **kwargs):
+                if args[0] == 'systemctl':
+                    return lite_runtime.subprocess.CompletedProcess(args, 0)
+                return real_run(args, **kwargs)
+            with patch.object(clients, 'RUNTIME', runtime_dir), patch.object(clients, 'STATE', state_dir), \
+                 patch.object(clients, 'SUBSCRIPTION_ROOT', subs), patch.object(clients, 'check_xray'), \
+                 patch.object(clients, 'systemctl') as client_systemctl, \
+                 patch.object(clients, 'wait_xray', side_effect=RuntimeError('listener failure')), \
+                 patch.object(lite_runtime, 'active', return_value=True), \
+                 patch.object(lite_runtime, 'systemctl') as rollback_systemctl, \
+                 patch.object(lite_runtime.subprocess, 'run', side_effect=command), \
+                 patch.object(clients.os, 'chown'):
+                with self.assertRaisesRegex(RuntimeError, 'listener failure'):
+                    clients.apply_client(state, state['clients'][0])
+            self.assertEqual(runtime_file.read_text(), 'old runtime')
+            self.assertEqual(state_file.read_text(), 'old state')
+            self.assertEqual((subs / 'old').read_text(), 'old subscription')
+            client_systemctl.assert_called_once_with('restart', clients.SERVICE)
+            self.assertTrue(all(call.args[-1] == clients.SERVICE for call in rollback_systemctl.call_args_list))

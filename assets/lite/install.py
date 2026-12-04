@@ -4,8 +4,9 @@
 # Adapted from 3x-ui Auto Nginx (mozaroc/3x-ui-pro, GFW4Fun/x-ui-pro).
 # See THIRD_PARTY_NOTICES.md and docs/NOTICE.md.
 import argparse
-from contextlib import contextmanager, closing
+from contextlib import closing
 import hashlib
+import grp
 import ipaddress
 import json
 import os
@@ -17,48 +18,28 @@ import socket
 import subprocess
 import sys
 import tempfile
-import time
 import traceback
 import zipfile
 
 from config import certificate_name, new_state, nginx_http, nginx_stream, save_state, valid_hostname, xray_config
-from connections import links
+from connections import links, subscription_urls, SUBSCRIPTION_ROOT
+from clients import initialize_subscriptions
+from runtime import (CommandError, run, write, active, systemctl, remove, wait_xray, applying,
+                     LIB, STATE, RUNTIME, UNIT, TMPFILES, SOCKET_DIR, SERVICE, check_xray)
 
 VERSION = 'v26.11.9'
 ARCHIVE = 'Xray-linux-64.zip'
 SHA256 = 'b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82'
-LIB = Path('/usr/local/lib/xray-auto-lite')
-STATE = Path('/etc/xray-auto-lite')
-RUNTIME = Path('/etc/xray-auto-lite-runtime')
 NGINX = Path('/etc/nginx')
 NGINX_MAIN = NGINX / 'nginx.conf'
 NGINX_HTTP = NGINX / 'xray-auto-lite-http.inc'
 NGINX_STREAM = NGINX / 'xray-auto-lite-stream.inc'
-UNIT = Path('/etc/systemd/system/xray-auto-lite.service')
-TMPFILES = Path('/etc/tmpfiles.d/xray-auto-lite.conf')
-SOCKET_DIR = Path('/run/xray-auto-lite-socket')
 MANAGER = Path('/usr/local/sbin/xray-auto-lite')
 HOOK = Path('/etc/letsencrypt/renewal-hooks/deploy/xray-auto-lite')
 WEB = Path('/var/www/xray-auto-lite')
 ACME = Path('/var/www/xray-auto-lite-acme')
-SERVICE = 'xray-auto-lite.service'
-INSTALL_PACKAGES = ['ca-certificates', 'curl', 'gpg', 'certbot', 'ufw']
+INSTALL_PACKAGES = ['ca-certificates', 'curl', 'gpg', 'certbot', 'ufw', 'qrencode']
 WORKER = 'xray-auto-lite'
-
-
-class CommandError(RuntimeError):
-    def __init__(self, component, code, reason=None):
-        self.returncode = code
-        super().__init__(f'{component} failed (exit {code})' + (f': {reason}' if reason else ''))
-
-
-def run(*args, capture=False, private=False, env=None, label=None):
-    process = subprocess.run(args, text=True, env=env, check=False, stdin=subprocess.DEVNULL,
-                             stdout=subprocess.PIPE if capture else subprocess.DEVNULL if private else None,
-                             stderr=subprocess.DEVNULL if private else None)
-    if process.returncode:
-        raise CommandError(label or args[0], process.returncode)
-    return process.stdout if capture else None
 
 
 def download(url, path):
@@ -84,19 +65,6 @@ def apt(*args):
         '-o', 'APT::Update::Error-Mode=any', '-o', 'DPkg::Options::=--force-confold',
         *args, env={**os.environ, 'DEBIAN_FRONTEND': 'noninteractive', 'NEEDRESTART_MODE': 'l'},
         label=f'APT {args[0]}')
-
-
-def write(path, content, mode=0o644):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=path.parent, mode='w', delete=False) as temp:
-        candidate = Path(temp.name)
-        try:
-            temp.write(content)
-            temp.flush()
-            candidate.chmod(mode)
-            candidate.replace(path)
-        finally:
-            candidate.unlink(missing_ok=True)
 
 
 def install_nginx(stage):
@@ -145,21 +113,6 @@ def install_nginx(stage):
     if uri is None:
         raise RuntimeError(f'APT nginx {version}: candidate is not from {repo}')
     apt('install', '-y', '--no-install-recommends', '--allow-downgrades', 'nginx=' + version)
-
-
-def active(unit):
-    return subprocess.run(['systemctl', 'is-active', '--quiet', unit]).returncode == 0
-
-
-def systemctl(*args):
-    run('systemctl', *args, label='systemctl ' + ' '.join(args))
-
-
-def remove(path):
-    if path.is_dir() and not path.is_symlink():
-        shutil.rmtree(path)
-    else:
-        path.unlink(missing_ok=True)
 
 
 def remove_legacy():
@@ -350,75 +303,6 @@ WantedBy=multi-user.target
     systemctl('daemon-reload')
 
 
-def wait_xray(domains):
-    listeners = {'reality': (socket.AF_INET, ('127.0.0.1', 8443)),
-                 'xhttp': (socket.AF_UNIX, '/run/xray-auto-lite-socket/xhttp.sock')}
-    for role in domains:
-        family, address = listeners[role]
-        for _ in range(50):
-            if not active(SERVICE):
-                raise RuntimeError(f'{SERVICE} exited before opening its {role} listener (see journalctl -u {SERVICE})')
-            try:
-                with closing(socket.socket(family, socket.SOCK_STREAM)) as conn:
-                    conn.settimeout(0.5)
-                    conn.connect(address)
-                break
-            except OSError:
-                time.sleep(0.1)
-        else:
-            raise RuntimeError(f'{SERVICE} did not open its {role} listener at {address}')
-
-
-@contextmanager
-def applying(stage, paths):
-    services = ('nginx.service', SERVICE, 'certbot.timer')
-    before = {name: (active(name), subprocess.run(
-        ['systemctl', 'is-enabled', '--quiet', name]).returncode == 0) for name in services}
-    backups = stage / 'previous'
-    backups.mkdir()
-    for i, path in enumerate(paths):
-        if path.exists() or path.is_symlink():
-            run('cp', '-a', '--', path, backups / str(i))
-    try:
-        yield
-    except BaseException:
-        def restore(action, operation, *args):
-            try:
-                operation(*args)
-            except Exception as error:
-                print(f'XRAY AUTO LITE rollback: {action}: {error}', file=sys.stderr)
-
-        if UNIT.exists():
-            restore(f'stop {SERVICE}', systemctl, 'stop', SERVICE)
-            if not before[SERVICE][1]:
-                restore(f'disable {SERVICE}', systemctl, 'disable', SERVICE)
-            restore(f'remove {SOCKET_DIR}', remove, SOCKET_DIR)
-
-        def restore_path(path, backup):
-            remove(path)
-            if backup.exists() or backup.is_symlink():
-                run('cp', '-a', '--', backup, path)
-
-        for i, path in enumerate(paths):
-            restore(f'restore {path}', restore_path, path, backups / str(i))
-        restore('reload systemd unit definitions', systemctl, 'daemon-reload')
-        if TMPFILES.exists():
-            restore(f'create runtime directory from {TMPFILES}', run, 'systemd-tmpfiles', '--create', TMPFILES.name)
-        for name, (running, enabled) in before.items():
-            try:
-                present = subprocess.run(['systemctl', 'cat', name], stdout=subprocess.DEVNULL,
-                                         stderr=subprocess.DEVNULL).returncode == 0
-            except OSError as error:
-                print(f'XRAY AUTO LITE rollback: inspect {name}: {error}', file=sys.stderr)
-                continue
-            if present:
-                action = 'enable' if enabled else 'disable'
-                restore(f'{action} {name}', systemctl, action, name)
-                action = 'restart' if running else 'stop'
-                restore(f'{action} {name}', systemctl, action, name)
-        raise
-
-
 def install(source, sha, domains, language, stage):
     print('LITE phase: Xray archive', flush=True)
     artifact = stage / ARCHIVE
@@ -448,17 +332,7 @@ def install(source, sha, domains, language, stage):
     save_state(state_file, state)
     runtime = stage / 'config.json'
     save_state(runtime, xray_config(state))
-    checked = subprocess.run([payload / 'xray', 'run', '-test', '-config', runtime],
-                             text=True, capture_output=True,
-                             env={**os.environ, 'XRAY_LOCATION_ASSET': str(payload)})
-    if checked.returncode:
-        reason = next((line for line in (checked.stdout + checked.stderr).splitlines()
-                       if line.startswith('Failed to start:')), 'see Xray config validation')
-        for secret in (state['client']['uuid'], *(state.get('reality', {}).get(key)
-                       for key in ('private_key', 'public_key', 'short_id')), state.get('xhttp', {}).get('path')):
-            if secret:
-                reason = reason.replace(secret, '[private]')
-        raise CommandError('Xray staged config.json', checked.returncode, reason)
+    check_xray(payload / 'xray', runtime, state, payload)
 
     apt('update')
     apt('install', '-y', '--no-install-recommends', *INSTALL_PACKAGES)
@@ -491,7 +365,7 @@ def install(source, sha, domains, language, stage):
     # nginx.org already has Stream built in. Retire only the distro's loader.
     loader = NGINX / 'modules-enabled/50-mod-stream.conf'
     with applying(stage, [NGINX_MAIN, NGINX_HTTP, NGINX_STREAM, STATE, RUNTIME, LIB,
-                          WEB, UNIT, TMPFILES, HOOK, MANAGER, loader, *sorted(legacy)]):
+                          WEB, SUBSCRIPTION_ROOT, UNIT, TMPFILES, HOOK, MANAGER, loader, *sorted(legacy)]):
         loader.unlink(missing_ok=True)
         for path in legacy:
             path.unlink()
@@ -520,7 +394,9 @@ def install(source, sha, domains, language, stage):
         STATE.mkdir(mode=0o700, exist_ok=True)
         STATE.chmod(0o700)
         write(STATE / 'state.json', state_file.read_text(), 0o600)
-        write(LIB / 'connections.py', (source / 'assets/lite/connections.py').read_text())
+        for module in ('config.py', 'connections.py', 'runtime.py', 'clients.py'):
+            write(LIB / module, (source / 'assets/lite' / module).read_text())
+        initialize_subscriptions(state, grp.getgrnam(nginx_group).gr_gid)
         write(MANAGER, (source / 'xray-latest.sh').read_text(), 0o755)
         write(HOOK, """#!/bin/sh
 set -eu
@@ -533,7 +409,10 @@ esac
 """, 0o755)
         systemctl('enable', 'nginx.service')
         systemctl('enable', '--now', 'certbot.timer')
-    print('\n'.join(links(state)))
+    default = state['clients'][0]
+    print('\n'.join(links(state, default)))
+    for name, url in subscription_urls(state, default).items():
+        print(f'{name}: {url}')
 
 
 def main():

@@ -70,6 +70,14 @@ for port in 14000 15000; do
 done
 kill -0 "$dns_pid"
 kill -0 "$pebble_pid"
+if [[ $profile == both ]]; then
+    curl -q -fsSL --connect-timeout 15 --max-time 180 \
+        'https://github.com/MetaCubeX/mihomo/releases/download/v1.19.34/mihomo-linux-amd64-compatible-v1.19.34.gz' \
+        -o "$work/mihomo.gz"
+    printf '%s  %s\n' '2763f5b414527f7baf6dc57e3f82f3ab561eedf34bfd7c2f2cde1f7e592efe06' "$work/mihomo.gz" | sha256sum --check
+    gzip -dc "$work/mihomo.gz" > "$work/mihomo"
+    chmod 0700 "$work/mihomo"
+fi
 
 sudo bash -s -- "$work" "$workspace" "$version" <<'ROOT'
 set -euo pipefail
@@ -80,6 +88,8 @@ mkdir -p "$root"/{root/lite,etc/systemd/network,etc/systemd/system/multi-user.ta
 cp -a "/lib/modules/$version" "$root/usr/lib/modules/"
 cp "$workspace/xray-latest.sh" "$workspace/tests/fresh/probe.py" "$work/issuer.crt" "$root/root/lite/"
 cp "$work/pebble/acme.crt" "$root/usr/local/share/ca-certificates/lite-acme.crt"
+cp "$work/issuer.crt" "$root/usr/local/share/ca-certificates/lite-issuer.crt"
+if [[ -f $work/mihomo ]]; then cp "$work/mihomo" "$root/root/lite/mihomo"; fi
 install -d -m 0700 "$root/root/.ssh"
 install -m 0600 "$work/ssh.pub" "$root/root/.ssh/authorized_keys"
 printf 'PermitRootLogin prohibit-password\nPort 2222\n' > "$root/etc/ssh/sshd_config.d/lite.conf"
