@@ -159,7 +159,7 @@ def boot(phase):
                                  '-netdev', 'user,id=n0,hostfwd=tcp:127.0.0.1:22220-:2222,hostfwd=tcp:127.0.0.1:18080-:80',
                                  '-device', 'virtio-net-pci,netdev=n0',
                                  '-kernel', str(WORK / 'kernel'), '-initrd', str(WORK / 'initrd'),
-                                 '-append', 'root=/dev/vda rw rootfstype=ext4 console=ttyS0 net.ifnames=0'],
+                                 '-append', 'root=/dev/vda rw rootfstype=ext4 console=ttyS0 net.ifnames=0 noresume'],
                                 stdout=serial, stderr=stderr)
 
 
@@ -170,15 +170,6 @@ def wait_ssh(vm, phase):
             reason = qemu_failure((WORK / f'{phase}.qemu.private.log').read_bytes())
             raise RuntimeError(f'QEMU {phase} exited with code {vm.returncode}: {reason}')
         if ssh('test "$(cat /proc/1/comm)" = systemd').returncode == 0:
-            serial = (WORK / f'{phase}.serial.private.log').read_text(errors='replace')
-            for line in serial.splitlines():
-                if re.match(r'^\[\s*\d+\.\d+\]', line) and re.search(r'clocksource|tsc|random|virtio|initramfs| Freeing |Run /init|waiting|timeout', line, re.I):
-                    if re.fullmatch(r'[A-Za-z0-9 ._@+()=/,:\[\]<>\-]+', line):
-                        print('Kernel diagnostic: ' + line, flush=True)
-            diagnostic = ssh("systemd-analyze time; systemd-analyze blame | head -15")
-            for line in diagnostic.stdout.decode('ascii', 'ignore').splitlines():
-                if re.fullmatch(r'[A-Za-z0-9 ._@+()=/\-]+', line):
-                    print('Boot diagnostic: ' + line, flush=True)
             return
         time.sleep(1)
     serial = (WORK / f'{phase}.serial.private.log').read_bytes()
