@@ -178,6 +178,10 @@ def require(command, phase, **kwargs):
         where = f' (probe.py:{frames[-1].decode()})' if frames else ''
         raise RuntimeError(f'{phase} failed{where} (exit {result.returncode})')
     print(f'{phase}: PASS', flush=True)
+    for marker in (b'Nginx unattended upgrade: PASS',
+                   b'Nginx unattended upgrade: BLOCKED (no previous compatible Stable package)'):
+        if marker in result.stdout:
+            print(marker.decode('ascii'), flush=True)
     return result.stdout
 
 
@@ -226,7 +230,7 @@ def main():
             'both': ('3', ['reality.lite.example', 'xhttp.lite.example']),
             'xhttp': ('2', ['xhttp.lite.example']),
         }[profile]
-        initial = ('\n'.join(['1', '1', choice, *names]) + '\n').encode()
+        initial = ('\n'.join(['1', '1', choice, *names, 'Y']) + '\n').encode()
         command = 'NO_COLOR=1 XRAY_AUTO_REF=' + shlex.quote(sha) + ' bash /root/lite/xray-latest.sh'
         with duration('Installation and manager'):
             try:
@@ -251,7 +255,7 @@ def main():
         print('interactive installer: PASS', flush=True)
         with duration('Checks'):
             require(f'python3 /root/lite/probe.py verify {profile} {sha} {mode}', 'TLS, firewall, transports and renewal',
-                    timeout=360, input=b'\n'.join(links[:len(names)] + urls[:3]) + b'\n')
+                    timeout=900, input=b'\n'.join(links[:len(names)] + urls[:3]) + b'\n')
         with duration('Reboot'):
             ssh('systemctl poweroff')
             vm.wait(timeout=45)

@@ -323,3 +323,14 @@ print('followup received')
                         self.assertEqual(response[-4:], socket.inet_aton('127.0.0.1'))
                         raise RuntimeError('fixture failure')
             self.assertEqual(resolver.read_text(), 'nameserver 192.0.2.1\n')
+            target = Path(tmp) / 'stub'
+            target.write_text('nameserver 127.0.0.53\n')
+            resolver.unlink()
+            resolver.symlink_to(target)
+            with patch.dict(sys.modules, {'fixtures': dns}):
+                with probe.mihomo_dns(resolver, ('127.0.0.1', 0)):
+                    self.assertFalse(resolver.is_symlink())
+                    self.assertEqual(target.read_text(), 'nameserver 127.0.0.53\n')
+            self.assertTrue(resolver.is_symlink())
+            self.assertEqual(resolver.readlink(), target)
+            self.assertEqual(target.read_text(), 'nameserver 127.0.0.53\n')

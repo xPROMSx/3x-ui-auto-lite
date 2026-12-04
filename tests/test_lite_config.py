@@ -105,6 +105,20 @@ class LiteConfig(unittest.TestCase):
                 rules = result['routing']['rules']
                 self.assertTrue(any('geoip:private' in rule.get('ip', []) for rule in rules))
                 self.assertTrue(any('bittorrent' in rule.get('protocol', []) for rule in rules))
+                self.assertEqual(result['routing']['domainStrategy'], 'AsIs')
+                self.assertEqual(result['outbounds'][0]['settings']['finalRules'], [{
+                    'action': 'block', 'ip': ['geoip:private', 'geoip:ru'],
+                    'delay': 0, 'logLevel': 'none'}])
+                self.assertTrue(any(rule.get('ip') == ['geoip:private', 'geoip:ru'] and
+                                    rule['outboundTag'] == 'blocked' for rule in rules))
+                self.assertTrue(any(rule.get('domain') == [
+                    'geosite:category-ru', 'domain:ipify.org', 'domain:ifconfig.me',
+                    'full:checkip.amazonaws.com', 'domain:ipapi.is', 'domain:iplocate.io',
+                    'domain:ip.sb', 'domain:2gis.com'] and rule['outboundTag'] == 'blocked'
+                                    for rule in rules))
+                for inbound in result['inbounds']:
+                    self.assertEqual(inbound['sniffing'], {'enabled': True,
+                        'destOverride': ['http', 'tls', 'quic'], 'routeOnly': True})
 
     def test_active_clients_and_empty_inbounds(self):
         reality = {'domain': 'r.example.org', 'private_key': 'private', 'short_id': 'aa'}

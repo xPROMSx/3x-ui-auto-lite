@@ -98,7 +98,22 @@ class Foundation(unittest.TestCase):
             python3() { :; }
             client_management() { printf 'Saved connections selected\n'; }
             select_language && manager_menu
-        """, ref=SHA, input='1\n1\n2\nxhttp.example.test\n2\n0\n')
+        """, ref=SHA, input='1\n1\n2\nxhttp.example.test\nY\n2\n0\n')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn('Child consumed menu input', result.stdout)
         self.assertIn('Saved connections selected', result.stdout)
+
+    def test_security_prompt_defaults_to_yes_and_accepts_no(self):
+        for answer, expected in (('', 'yes'), ('Y', 'yes'), ('y', 'yes'), ('N', 'no'), ('n', 'no')):
+            with self.subTest(answer=answer):
+                result = self.shell(r'''
+                    check_platform() { :; }
+                    acquire_stack_lock() { :; }
+                    pin_project_source() { :; }
+                    curl() { :; }
+                    tar() { :; }
+                    python3() { printf 'args: %s\n' "$*"; }
+                    install_stack
+                ''', ref=SHA, input='2\nxhttp.example.test\n' + answer + '\n')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('--security=' + expected, result.stdout)

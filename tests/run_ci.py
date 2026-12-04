@@ -12,6 +12,7 @@ SUITES = {
         'test_connections.Connections',
         'test_lite_config.LiteConfig',
         'test_install_failures.InstallFailures',
+        'test_lite_security.LiteSecurity',
         'test_git_identity.GitIdentity',
         'test_cover_sites.CoverResources',
     ),

@@ -43,8 +43,8 @@ class ProbeFailure(RuntimeError):
         super().__init__(f'{scenario} at probe.py:{line} (exit {code})')
 
 
-def run(*args, data=None, check=True, env=None, scenario=None):
-    result = subprocess.run(args, input=data, capture_output=True, timeout=100, check=False, env=env)
+def run(*args, data=None, check=True, env=None, scenario=None, timeout=100):
+    result = subprocess.run(args, input=data, capture_output=True, timeout=timeout, check=False, env=env)
     if check and result.returncode:
         caller = inspect.currentframe().f_back
         raise ProbeFailure(scenario or caller.f_code.co_name, caller.f_lineno, result.returncode)
@@ -342,20 +342,64 @@ def mihomo_dns(resolver=Path('/etc/resolv.conf'), endpoint=('127.0.0.1', 53)):
     from socketserver import UDPServer
     from fixtures import DNS, TCPDNS, TCPServer
 
-    previous = resolver.read_bytes()
+    link = os.readlink(resolver) if resolver.is_symlink() else None
+    previous = None if link is not None else resolver.read_bytes()
     with UDPServer(endpoint, DNS) as udp, TCPServer(endpoint, TCPDNS) as tcp:
         workers = [threading.Thread(target=server.serve_forever, daemon=True) for server in (udp, tcp)]
         for worker in workers:
             worker.start()
         try:
+            if link is not None:
+                resolver.unlink()
             resolver.write_text('nameserver 127.0.0.1\n')
             yield udp.server_address
         finally:
-            resolver.write_bytes(previous)
+            if link is not None:
+                resolver.unlink()
+                resolver.symlink_to(link)
+            else:
+                resolver.write_bytes(previous)
             udp.shutdown()
             tcp.shutdown()
             for worker in workers:
                 worker.join()
+
+
+def bittorrent_probe(proxy):
+    import socketserver
+    import struct
+
+    class Echo(socketserver.BaseRequestHandler):
+        def handle(self):
+            data = self.request.recv(128)
+            self.request.sendall(data)
+
+    handshake = b'\x13BitTorrent protocol' + b'\x00' * 48
+    with socketserver.TCPServer((FIXTURE_IP, 0), Echo) as server:
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            with socket.create_connection(server.server_address, timeout=3) as direct:
+                direct.sendall(handshake)
+                assert direct.recv(128) == handshake
+            port = urlsplit(proxy[-2]).port
+            with socket.create_connection(('127.0.0.1', port), timeout=3) as tunnel:
+                tunnel.settimeout(5)
+                tunnel.sendall(b'\x05\x01\x00')
+                assert tunnel.recv(2) == b'\x05\x00'
+                tunnel.sendall(b'\x05\x01\x00\x01' + socket.inet_aton(FIXTURE_IP)
+                               + struct.pack('!H', server.server_address[1]))
+                response = tunnel.recv(10)
+                assert len(response) == 10 and response[1] == 0
+                tunnel.sendall(handshake)
+                try:
+                    result = tunnel.recv(128)
+                except ConnectionResetError:
+                    result = b''
+                assert result == b'', 'BitTorrent handshake reached the destination'
+        finally:
+            server.shutdown()
+            worker.join()
 
 
 def transports(uris, roles, profiles, clash, state, urls):
@@ -381,7 +425,16 @@ def transports(uris, roles, profiles, clash, state, urls):
     # A local test destination using a non-private address exercises freedom
     # without weakening or bypassing the installer's private-address rules.
     run('ip', 'addr', 'add', FIXTURE_IP + '/32', 'dev', 'lo')
-    with ThreadingHTTPServer((FIXTURE_IP, 18081), Origin) as server:
+    run('ip', 'addr', 'add', '77.88.55.88/32', 'dev', 'lo')
+    hosts = Path('/etc/hosts')
+    original_hosts = hosts.read_text()
+    blocked_domains = ('yandex.ru', 'ipify.org', 'ifconfig.me', 'checkip.amazonaws.com',
+                       'ipapi.is', 'iplocate.io', 'ip.sb', '2gis.com')
+    hosts.write_text(original_hosts + '\n' + FIXTURE_IP + ' allowed-route.lite.example '
+                     + ' '.join(blocked_domains) + ' sub.checkip.amazonaws.com\n'
+                     + '77.88.55.88 unknown-route.lite.example\n'
+                     + '127.0.0.1 private-route.lite.example\n')
+    with ThreadingHTTPServer(('0.0.0.0', 18081), Origin) as server:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
@@ -389,6 +442,20 @@ def transports(uris, roles, profiles, clash, state, urls):
                 with client(uri, role) as curl:
                     assert hashlib.sha256(run(*curl, scenario=f'{role.upper()} URI download').stdout).digest() == hashlib.sha256(payload).digest()
                     assert run(*curl, '--data-binary', '@-', data=payload, scenario=f'{role.upper()} URI upload').stdout == hashlib.sha256(payload).hexdigest().encode()
+                    for target in ('allowed-route.lite.example', 'sub.checkip.amazonaws.com'):
+                        assert run(*curl[:-1], f'http://{target}:18081/short').stdout == b'ok'
+                    for target in (*blocked_domains, '77.88.55.88', 'unknown-route.lite.example',
+                                   '127.0.0.1', 'private-route.lite.example'):
+                        direct = run('curl', '--noproxy', '*', '-fsS', '--max-time', '3',
+                                     f'http://{target}:18081/short', check=False)
+                        assert direct.returncode == 0 and direct.stdout == b'ok', f'{target}: control unavailable'
+                        started = time.monotonic()
+                        host_override = ('-H', 'Host: allowed-route.lite.example') if target == '77.88.55.88' else ()
+                        blocked = run(*curl[:-1], '--max-time', '5', *host_override,
+                                      f'http://{target}:18081/short', check=False)
+                        assert blocked.returncode != 0, f'{target}: proxy did not block destination'
+                        assert time.monotonic() - started < 5, f'{target}: unexpected blocking delay'
+                    bittorrent_probe(curl)
                 with client(uri, role, wrong_uuid=True) as curl:
                     assert run(*curl, check=False).returncode != 0
             for profile in profiles:
@@ -397,6 +464,9 @@ def transports(uris, roles, profiles, clash, state, urls):
                     assert hashlib.sha256(run(*curl, scenario=f'imported Xray JSON {role} traffic').stdout).digest() == hashlib.sha256(payload).digest()
             if len(roles) == 2:
                 lifecycle(uris, urls, state, roles)
+                with client(uris[0], roles[0]) as curl:
+                    assert run(*curl[:-1], 'http://allowed-route.lite.example:18081/short').stdout == b'ok'
+                    assert run(*curl[:-1], 'http://yandex.ru:18081/short', check=False).returncode != 0
                 mihomo = '/root/lite/mihomo'
                 with mihomo_dns():
                     for node in clash['proxies']:
@@ -409,6 +479,7 @@ def transports(uris, roles, profiles, clash, state, urls):
         finally:
             server.shutdown()
             thread.join()
+            hosts.write_text(original_hosts)
 
 
 def verify_saved_subscriptions(snapshot, state, roles):
@@ -416,6 +487,132 @@ def verify_saved_subscriptions(snapshot, state, roles):
     assert saved['state'] == state
     _, _, data = subscriptions(saved['uris'], saved['urls'], state, roles)
     assert [base64.b64encode(payload).decode() for payload in data] == saved['payloads']
+
+
+def verify_reboot_routing(snapshot, roles):
+    class Origin(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'ok')
+
+    uris = json.loads(snapshot.read_text())['uris']
+    hosts = Path('/etc/hosts')
+    previous = hosts.read_text()
+    run('ip', 'addr', 'add', FIXTURE_IP + '/32', 'dev', 'lo')
+    hosts.write_text(previous + '\n' + FIXTURE_IP + ' allowed-route.lite.example yandex.ru\n')
+    try:
+        with ThreadingHTTPServer(('0.0.0.0', 18081), Origin) as server:
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                assert run('curl', '--noproxy', '*', '-fsS', 'http://yandex.ru:18081/').stdout == b'ok'
+                for uri, role in zip(uris, roles, strict=True):
+                    with client(uri, role) as curl:
+                        assert run(*curl[:-1], 'http://allowed-route.lite.example:18081/').stdout == b'ok'
+                        assert run(*curl[:-1], 'http://yandex.ru:18081/', check=False).returncode != 0
+                        assert run(*curl[:-1], 'http://127.0.0.1:18081/', check=False).returncode != 0
+            finally:
+                server.shutdown()
+                worker.join()
+    finally:
+        hosts.write_text(previous)
+
+
+def verify_security(reboot):
+    units = ('fail2ban.service', 'apt-daily.timer', 'apt-daily-upgrade.timer', 'systemd-resolved.service')
+    run('systemctl', 'is-enabled', *units)
+    run('systemctl', 'is-active', *units)
+    run('fail2ban-client', '-t')
+    for key, expected in (('maxretry', b'5'), ('findtime', b'1800'), ('bantime', b'604800')):
+        assert run('fail2ban-client', 'get', 'sshd', key).stdout.strip() == expected
+    dump = run('fail2ban-client', '-d').stdout
+    assert b'nftables-multiport' in dump and b'2222' in dump
+    if not reboot:
+        test_ip = '192.0.2.231'
+        run('fail2ban-client', 'set', 'sshd', 'banip', test_ip)
+        try:
+            nft = run('nft', 'list', 'ruleset').stdout
+            assert test_ip.encode() in nft and b'2222' in nft
+        finally:
+            run('fail2ban-client', 'set', 'sshd', 'unbanip', test_ip)
+        assert test_ip.encode() not in run('nft', 'list', 'ruleset').stdout
+    apt = run('apt-config', 'dump').stdout
+    for item in (b'APT::Periodic::Enable "1"', b'APT::Periodic::Update-Package-Lists "1"',
+                 b'APT::Periodic::Unattended-Upgrade "1"', b'Automatic-Reboot "true"',
+                 b'Automatic-Reboot-WithUsers "true"', b'Automatic-Reboot-Time "03:30"',
+                 b'origin=nginx,label=nginx,archive=stable'):
+        assert item in apt, item
+    apt_policy = run('apt-cache', 'policy', 'nginx').stdout
+    assert b'nginx.org/packages/' in apt_policy and b'o=nginx' in apt_policy and b'a=stable' in apt_policy
+    assert Path('/etc/apt/preferences.d/xray-auto-lite-nginx').read_text() == (
+        'Package: nginx\nPin: origin nginx.org\nPin-Priority: 900\n')
+    assert run('busctl', 'get-property', 'org.freedesktop.resolve1', '/org/freedesktop/resolve1',
+               'org.freedesktop.resolve1.Manager', 'DNSOverTLS').stdout.strip() == b's "yes"'
+    run('resolvectl', 'query', '--cache=no', 'debian.org')
+    run('getent', 'ahosts', 'debian.org')
+    swap = Path('/swapfile')
+    assert swap.is_file() and swap.stat().st_uid == 0 and swap.stat().st_mode & 0o777 == 0o600
+    assert swap.stat().st_size == 1024**3
+    assert any(line.split()[0] == '/swapfile' for line in Path('/proc/swaps').read_text().splitlines()[1:])
+    assert Path('/etc/fstab').read_text().splitlines().count('/swapfile none swap sw 0 0') == 1
+
+
+def verify_nginx_unattended_upgrade():
+    current = run('dpkg-query', '-W', '-f=${Version}', 'nginx').stdout.decode()
+    entries = run('apt-cache', 'madison', 'nginx').stdout.decode().splitlines()
+    versions = []
+    for line in entries:
+        parts = [part.strip() for part in line.split('|')]
+        if len(parts) != 3 or 'https://nginx.org/packages/ubuntu ' not in parts[2]:
+            continue
+        version = parts[1]
+        if (run('dpkg', '--compare-versions', version, 'lt', current, check=False).returncode == 0 and
+                run('dpkg', '--compare-versions', version, 'ge', '1.29.4', check=False).returncode == 0):
+            versions.append(version)
+    if not versions:
+        print('Nginx unattended upgrade: BLOCKED (no previous compatible Stable package)', flush=True)
+        return
+    previous = versions[0]
+    for version in versions[1:]:
+        if run('dpkg', '--compare-versions', version, 'gt', previous, check=False).returncode == 0:
+            previous = version
+    run('apt-get', '-o', 'DPkg::Lock::Timeout=300', '-y', '--allow-downgrades',
+        '--no-install-recommends', 'install', 'nginx=' + previous,
+        env={**os.environ, 'DEBIAN_FRONTEND': 'noninteractive'}, timeout=600)
+    assert run('dpkg-query', '-W', '-f=${Version}', 'nginx').stdout.decode() == previous
+    candidate = run('apt-cache', 'policy', 'nginx').stdout.decode()
+    assert f'Candidate: {current}' in candidate
+    run('unattended-upgrade', '--dry-run', '--debug', scenario='Nginx unattended upgrade dry run', timeout=600)
+    run('unattended-upgrade', '--debug', scenario='Nginx unattended upgrade', timeout=600)
+    assert run('dpkg-query', '-W', '-f=${Version}', 'nginx').stdout.decode() == current
+    run('nginx', '-t')
+    run('systemctl', 'is-active', 'nginx.service')
+    print('Nginx unattended upgrade: PASS', flush=True)
+
+
+def verify_dns_tls_failure_rollback():
+    sys.path.insert(0, '/usr/local/lib/xray-auto-lite')
+    import security
+    previous = security.DNS_POLICY.read_bytes()
+    resolver = os.readlink(security.RESOLV)
+    security.DOT_SERVERS = tuple(server.split('#')[0] + '#invalid.lite.example'
+                                 for server in security.DOT_SERVERS)
+    security.DOT = security.DOT.replace('one.one.one.one', 'invalid.lite.example').replace(
+        'dns.google', 'invalid.lite.example')
+    try:
+        security.configure_dns(lambda *args: None)
+    except RuntimeError as error:
+        assert 'restored system DNS verified' in str(error), str(error)
+    else:
+        raise AssertionError('DoT accepted a server with the wrong TLS name')
+    assert security.DNS_POLICY.read_bytes() == previous
+    assert security.RESOLV.is_symlink() and os.readlink(security.RESOLV) == resolver
+    run('resolvectl', 'query', '--cache=no', 'debian.org')
+    run('getent', 'ahosts', 'debian.org')
 
 
 def verify(profile, sha, mode, reboot):
@@ -426,6 +623,7 @@ def verify(profile, sha, mode, reboot):
     assert STATE.stat().st_mode & 0o777 == 0o600 and STATE.stat().st_uid == 0
     run('systemctl', 'is-enabled', UNIT, 'nginx.service', 'certbot.timer')
     run('systemctl', 'is-active', UNIT, 'nginx.service', 'certbot.timer')
+    verify_security(reboot)
     status = run('ufw', 'status', env={**os.environ, 'LC_ALL': 'C'}).stdout
     assert b'Status: active' in status and b'2222/tcp' in status
     if mode == 'compatibility':
@@ -463,7 +661,14 @@ def verify(profile, sha, mode, reboot):
     snapshot = Path('/root/lite/state-after-check.json')
     if reboot:
         verify_saved_subscriptions(snapshot, state, roles)
+        verify_reboot_routing(snapshot, roles)
         return
+    if profile == 'both':
+        verify_dns_tls_failure_rollback()
+        verify_nginx_unattended_upgrade()
+        for role in roles:
+            cover(state[role]['domain'], role)
+            tls(state[role]['domain'], h2=role == 'xhttp')
     # The client input comes exclusively from the manager output over SSH stdin.
     supplied = sys.stdin.read().splitlines()
     uris, urls = supplied[:len(roles)], supplied[len(roles):]

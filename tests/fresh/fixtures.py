@@ -4,7 +4,9 @@
 # SPDX-License-Identifier: GPL-3.0-only
 import socket
 import socketserver
+import ssl
 import struct
+import sys
 import threading
 
 DOMAINS = {b'reality.lite.example', b'xhttp.lite.example'}
@@ -52,8 +54,50 @@ class TCPServer(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
 
 
+class TLSDNS(socketserver.StreamRequestHandler):
+    def handle(self):
+        self.connection.settimeout(10)
+        while True:
+            header = self.rfile.read(2)
+            if len(header) != 2:
+                return
+            length, = struct.unpack('!H', header)
+            packet = self.rfile.read(length)
+            if len(packet) != length:
+                return
+            response = reply(packet)
+            # Fixture names are local; other questions use the runner's resolver.
+            if response and response[3] & 15 == 3:
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as upstream:
+                    upstream.settimeout(5)
+                    upstream.sendto(packet, (RESOLVER, 53))
+                    response = upstream.recv(65535)
+            if response:
+                self.wfile.write(struct.pack('!H', len(response)) + response)
+                self.wfile.flush()
+
+
+class TLSServer(TCPServer):
+    def get_request(self):
+        connection, address = super().get_request()
+        try:
+            return self.context.wrap_socket(connection, server_side=True), address
+        except Exception:
+            connection.close()
+            raise
+
+
 if __name__ == '__main__':
-    endpoint = ('127.0.0.1', 1053)
-    with socketserver.UDPServer(endpoint, DNS) as udp, TCPServer(endpoint, TCPDNS) as tcp:
-        threading.Thread(target=udp.serve_forever, daemon=True).start()
-        tcp.serve_forever()
+    if sys.argv[1:] and sys.argv[1] == '--tls':
+        RESOLVER = next(line.split()[1] for line in open('/etc/resolv.conf')
+                        if line.startswith('nameserver '))
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(sys.argv[2], sys.argv[3])
+        with TLSServer(('0.0.0.0', 1853), TLSDNS) as tls:
+            tls.context = context
+            tls.serve_forever()
+    else:
+        endpoint = ('127.0.0.1', 1053)
+        with socketserver.UDPServer(endpoint, DNS) as udp, TCPServer(endpoint, TCPDNS) as tcp:
+            threading.Thread(target=udp.serve_forever, daemon=True).start()
+            tcp.serve_forever()

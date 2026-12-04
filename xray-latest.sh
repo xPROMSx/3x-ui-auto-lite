@@ -163,7 +163,7 @@ client_management() (
 )
 
 install_stack() (
-    local choice role name stage
+    local choice role name stage security
     local -a roles=() domains=()
     check_platform || return
     ui_text '\nInstallation fully replaces the existing proxy stack.\n' '\nУстановка полностью заменяет существующий прокси-стек.\n'
@@ -182,6 +182,15 @@ install_stack() (
         ui_text '  %s hostname: ' '  Домен %s: ' "${role^^}"
         IFS= read -r name || return 1
         domains+=("--$role=$name")
+    done
+    while :; do
+        ui_text 'Enhance VPS security? [Y/n]: ' 'Усилить безопасность VPS? [Y/n]: '
+        IFS= read -r security || return 1
+        case "$security" in
+            ''|[Yy]) security=yes; break ;;
+            [Nn]) security=no; break ;;
+            *) ui_text 'Enter Y or N.\n' 'Введите Y или N.\n' ;;
+        esac
     done
     # The manager keeps its terminal input. The install subshell has no more prompts.
     exec </dev/null
@@ -202,7 +211,7 @@ install_stack() (
         "https://codeload.github.com/xPROMSx/Xray-Auto-Lite/tar.gz/$PROJECT_REF" \
         -o "$stage/source.tar.gz" || { msg_err "Cannot download LITE source $PROJECT_REF."; return 1; }
     tar -xzf "$stage/source.tar.gz" -C "$stage" --strip-components=1 || return
-    python3 "$stage/assets/lite/install.py" "$PROJECT_REF" "$UI_LANG" "${domains[@]}"
+    python3 "$stage/assets/lite/install.py" "$PROJECT_REF" "$UI_LANG" "--security=$security" "${domains[@]}"
 )
 
 manager_menu() {
