@@ -605,6 +605,7 @@ def verify_security(reboot):
 
 
 def verify_nginx_unattended_upgrade():
+    started = time.monotonic()
     current = run('dpkg-query', '-W', '-f=${Version}', 'nginx').stdout.decode()
     entries = run('apt-cache', 'madison', 'nginx').stdout.decode().splitlines()
     versions = []
@@ -635,6 +636,7 @@ def verify_nginx_unattended_upgrade():
     run('nginx', '-t')
     run('systemctl', 'is-active', 'nginx.service')
     print('Nginx unattended upgrade: PASS', flush=True)
+    print(f'APT unattended-upgrade duration: {time.monotonic() - started:.1f}s', flush=True)
 
 
 def verify_apt_mask_rollback():

@@ -15,7 +15,10 @@ else
     sha=$(git rev-parse HEAD)
 fi
 if (( EUID == 0 )); then sudo() { "$@"; }; fi
-work=$(mktemp -d)
+work_root=${LITE_WORKDIR_ROOT:-${TMPDIR:-/tmp}}
+mkdir -p "$work_root"
+work=$(mktemp -d "$work_root/lite-fresh.XXXXXX")
+work_started=$SECONDS
 container=
 pebble_pid= dns_pid= dot_pid=
 cleanup() {
@@ -26,6 +29,8 @@ cleanup() {
     sudo rm -rf -- "$work"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 trap 'rc=$?; echo "Fresh failed at run.sh:$LINENO after $((SECONDS - started))s (exit $rc)" >&2' ERR
 
 rootfs=${LITE_ROOTFS_CACHE:-"$work/rootfs.tar"}
@@ -37,13 +42,41 @@ if [[ ! -s $rootfs ]]; then
     mv "$rootfs.tmp" "$rootfs"
 fi
 mkdir "$work/root"
+phase_started=$SECONDS
 sudo tar -xf "$rootfs" -C "$work/root"
+printf 'Rootfs preparation duration: %ss\n' "$((SECONDS - phase_started))"
+phase_started=$SECONDS
 kernel=$(find /boot -maxdepth 1 -name 'vmlinuz-*-generic' -type f | sort -V | tail -1)
 version=${kernel##*/vmlinuz-}
 test -n "$version"
-sudo mkinitramfs -o "$work/initrd" "$version"
-sudo cp "$kernel" "$work/kernel"
-sudo chmod 0644 "$work/initrd" "$work/kernel"
+kernel_inputs=$( {
+    sha256sum "$kernel"
+    find "/lib/modules/$version" /etc/initramfs-tools -type f -printf '%p %s %T@\n' | sort
+} | sha256sum | cut -d' ' -f1)
+tools_id=${LITE_TOOLS_IMAGE_ID:-unknown}
+cache=${LITE_KERNEL_CACHE:-/lite-kernel-cache}
+kernel_key=$(printf '%s\n%s\n%s\n' "$tools_id" "$version" "$kernel_inputs" | sha256sum | cut -c1-24)
+mkdir -p "$cache"
+kernel_cache="$cache/$kernel_key"
+exec 8>"$cache/$kernel_key.lock"
+flock 8
+if [[ -s $kernel_cache/kernel && -s $kernel_cache/initrd ]]; then
+    cp "$kernel_cache/kernel" "$work/kernel"
+    cp "$kernel_cache/initrd" "$work/initrd"
+    printf 'Kernel cache: HIT (%s)\n' "$kernel_key"
+else
+    cache_tmp=$(mktemp -d "$cache/$kernel_key.XXXXXX")
+    mkinitramfs -o "$cache_tmp/initrd" "$version"
+    cp "$kernel" "$cache_tmp/kernel"
+    chmod 0444 "$cache_tmp/initrd" "$cache_tmp/kernel"
+    if [[ -d $kernel_cache ]]; then rm -rf "$kernel_cache"; fi
+    mv "$cache_tmp" "$kernel_cache"
+    cp "$kernel_cache/kernel" "$work/kernel"
+    cp "$kernel_cache/initrd" "$work/initrd"
+    printf 'Kernel cache: MISS (%s)\n' "$kernel_key"
+fi
+chmod 0644 "$work/initrd" "$work/kernel"
+printf 'Kernel preparation duration: %ss\n' "$((SECONDS - phase_started))"
 ssh-keygen -q -t ed25519 -N '' -f "$work/ssh"
 mkdir "$work/pebble"
 openssl req -x509 -newkey rsa:2048 -nodes -days 2 -keyout "$work/pebble/acme.key" \
@@ -164,5 +197,5 @@ truncate -s 8G "$work/disk.raw"
 mkfs.ext4 -q -F -d "$root" "$work/disk.raw"
 chmod 0666 "$work/disk.raw"
 ROOT
-printf 'Preparation duration: %ss\n' "$((SECONDS - started))"
+printf 'Preparation duration: %ss\n' "$((SECONDS - work_started))"
 python3 tests/fresh/acceptance.py "$work" "$sha" "$profile" "$mode"

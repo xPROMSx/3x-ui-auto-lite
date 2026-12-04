@@ -26,12 +26,13 @@ git diff --check
 
 Use the canonical runner, not unittest discover. Register each active TestCase in exactly one suite. Targeted tests: python3 tests/run_ci.py --suite nonroot --test test_foundation.Foundation. Use `--suite covers --test test_cover_sites.CoverVariants.test_a1` for one cover shard. Hosted CI invokes `bash tests/fresh/run.sh <image> <profile>`.
 
-For local Fresh on DPHOME, use the prepared `xui-systemd-tools:latest` Docker image and a readable and writable `/dev/kvm`. If the Codex sandbox hides KVM, request permission for this isolated test; do not change its security settings. Commit the candidate first: the runner requires a clean worktree and packages exactly HEAD with `git archive`. A guest-only curl shim supplies that archive for the matching GitHub source URL; the production installer and hosted CI retain their normal download path. The installer runs inside the disposable VM, not on WSL. The existing rootfs and verified Pebble/Mihomo fixtures are cached under `~/.cache/3x-ui-auto-nginx`; runs use fixed ports and must be sequential.
+For local Fresh on DPHOME, use the prepared `xui-systemd-tools:latest` Docker image and a readable and writable `/dev/kvm`. The `--all` command runs Ubuntu 24.04 / REALITY, Ubuntu 26.04 / both and Debian 13 / XHTTP in isolated containers from one archive of exact committed HEAD. It caps concurrency from available CPU and RAM, reserving 4 GiB for WSL; each VM starts at 4 vCPU and 6144 MiB. If the sandbox hides KVM, request permission for this isolated test; do not change host security settings. The run requires a clean worktree, packages exactly HEAD with `git archive`, and mounts the source snapshot read-only. A guest-only curl shim supplies the archive for the matching GitHub source URL; the production installer and hosted CI retain their normal download path. The installer runs inside the disposable VM, not on WSL. Rootfs and kernel/initrd caches are keyed to their inputs; verified Pebble/Mihomo fixtures may be reused from `~/.cache/3x-ui-auto-nginx`. Temporary VM workdirs use that native ext4 cache, not `/mnt/c` or the Docker writable layer. The matrix waits for every scenario, reports each result and exits nonzero if any fails.
 
 ```bash
+time bash tests/fresh/run-local.sh --all
+
+# Optional: run one scenario with the same isolated harness.
 time bash tests/fresh/run-local.sh ubuntu:26.04 both compatibility
-time bash tests/fresh/run-local.sh ubuntu:24.04 reality compatibility
-time bash tests/fresh/run-local.sh debian:13 xhttp clean
 ```
 
 For bugs: reproduce RED, minimal fix, same test GREEN, then applicable suite. Do not weaken assertions or skip tests to obtain green. CI at final HEAD and the agreed acceptance level are required before merge. Report PASS / FAIL / IN PROGRESS / NOT RUN / BLOCKED accurately.
