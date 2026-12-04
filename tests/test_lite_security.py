@@ -11,6 +11,30 @@ import security
 
 
 class LiteSecurity(unittest.TestCase):
+    def test_configure_apt_reads_global_policy_for_release_metadata(self):
+        from contextlib import nullcontext
+        from unittest.mock import Mock
+        policy = (' 500 https://nginx.org/packages/ubuntu resolute/nginx amd64 Packages\n'
+                  '     release o=nginx,a=stable,n=resolute,l=nginx,c=nginx,b=amd64\n'
+                  '     origin nginx.org\n')
+        package = ('nginx:\n  Candidate: 1.30.8-1~resolute\n'
+                   '  500 https://nginx.org/packages/ubuntu resolute/nginx amd64 Packages\n')
+        apt_dump = ('Automatic-Reboot "true" Automatic-Reboot-WithUsers "true" '
+                    'Automatic-Reboot-Time "03:30" origin=nginx,label=nginx,archive=stable')
+        def command(*args, **kwargs):
+            if args == ('apt-cache', 'policy'):
+                return policy
+            if args == ('apt-cache', 'policy', 'nginx'):
+                return package
+            if args == ('apt-config', 'dump'):
+                return apt_dump
+            self.fail(f'unexpected command {args}')
+        with patch.object(security.Path, 'read_text', return_value='ID=ubuntu\nVERSION_CODENAME=resolute\n'), \
+             patch.object(security, 'rollback', return_value=nullcontext()), patch.object(security, 'run', side_effect=command), \
+             patch.object(security, 'write'), patch.object(security, 'systemctl'), \
+             patch.object(security, 'active', return_value=True), patch.object(security, 'enabled', return_value=True):
+            security.configure_apt(Mock())
+
     def test_running_foreign_ssh_jail_is_preserved_when_service_is_not_enabled(self):
         with tempfile.TemporaryDirectory() as tmp:
             jail = Path(tmp) / 'lite.local'

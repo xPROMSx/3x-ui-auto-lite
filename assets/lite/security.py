@@ -119,7 +119,7 @@ def configure_apt(apt):
     timers = ('apt-daily.timer', 'apt-daily-upgrade.timer')
     with rollback((APT_POLICY, APT_PIN), timers):
         apt('install', '-y', '--no-install-recommends', 'unattended-upgrades')
-        nginx = nginx_origin(run('apt-cache', 'policy', 'nginx', capture=True), os_id, codename)
+        nginx = nginx_origin(run('apt-cache', 'policy', capture=True), os_id, codename)
         write(APT_POLICY, apt_config(os_id, nginx))
         write(APT_PIN, 'Package: nginx\nPin: origin nginx.org\nPin-Priority: 900\n')
         for timer in timers:

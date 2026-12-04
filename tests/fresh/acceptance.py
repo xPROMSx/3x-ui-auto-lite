@@ -161,7 +161,13 @@ def wait_ssh(vm, phase):
     raise RuntimeError('SSH on guest port 2222 did not become ready')
 
 
-def require(command, phase, **kwargs):
+def security_results(output):
+    matches = re.findall(rb'(?m)^Security (Fail2ban|APT|DNS-over-TLS|swap): '
+                         rb'(configured|FAILED|existing SSH jail preserved|existing swap preserved)(?=[:\r\n]|$)', output)
+    return {name.decode(): result.decode() for name, result in matches}
+
+
+def require(command, phase, *, security_output=b'', **kwargs):
     try:
         result = ssh(command, **kwargs)
     except subprocess.TimeoutExpired as error:
@@ -170,10 +176,14 @@ def require(command, phase, **kwargs):
     if result.returncode:
         # Keep raw output private. Report only fixed probe names / source lines.
         (WORK / 'probe.private.log').write_bytes(result.stdout + result.stderr)
-        details = re.search(rb'(?m)^LITE probe failure: scenario=([A-Za-z0-9 _-]+) line=([0-9]+) exit=([0-9]+)\r?$', result.stderr)
+        details = re.search(rb'(?m)^LITE probe failure: scenario=([A-Za-z0-9 _=.,:/-]{1,160}) line=([0-9]+) exit=([0-9]+)\r?$', result.stderr)
         if details:
             scenario, line, code = (item.decode('ascii') for item in details.groups())
-            raise RuntimeError(f'{phase}: {scenario} at probe.py:{line} (exit {code})')
+            component = scenario.split(' ', 1)[0]
+            results = security_results(security_output)
+            suffix = f'; Security {component}={results.get(component, "not reported")}' if component in (
+                'Fail2ban', 'APT', 'DNS-over-TLS', 'swap') else ''
+            raise RuntimeError(f'{phase}: {scenario} at probe.py:{line} (exit {code}){suffix}')
         frames = re.findall(rb'File "/root/lite/probe.py", line ([0-9]+)', result.stderr)
         where = f' (probe.py:{frames[-1].decode()})' if frames else ''
         raise RuntimeError(f'{phase} failed{where} (exit {result.returncode})')
@@ -203,7 +213,9 @@ def installer_failure(output):
             if type(failure.get(field)) is int:
                 details.append(f'{field}={failure[field]}')
         break
-    return ': '.join((last_phase(output), ', '.join(details) or 'manager did not emit matching installed links'))
+    statuses = ', '.join(f'{name}={value}' for name, value in security_results(output).items())
+    return ': '.join((last_phase(output), ', '.join(details) or 'manager did not emit matching installed links')) + (
+        '; Security ' + statuses if statuses else '')
 
 
 def timeout_stage(output):
@@ -255,14 +267,15 @@ def main():
         print('interactive installer: PASS', flush=True)
         with duration('Checks'):
             require(f'python3 /root/lite/probe.py verify {profile} {sha} {mode}', 'TLS, firewall, transports and renewal',
-                    timeout=900, input=b'\n'.join(links[:len(names)] + urls[:3]) + b'\n')
+                    timeout=900, input=b'\n'.join(links[:len(names)] + urls[:3]) + b'\n', security_output=output)
         with duration('Reboot'):
             ssh('systemctl poweroff')
             vm.wait(timeout=45)
             vm = boot('cold boot')
             wait_ssh(vm, 'cold boot')
         with duration('Post-reboot checks'):
-            require(f'python3 /root/lite/probe.py reboot {profile} {sha} {mode}', 'reboot and saved service state', timeout=180)
+            require(f'python3 /root/lite/probe.py reboot {profile} {sha} {mode}', 'reboot and saved service state',
+                    timeout=180, security_output=output)
     finally:
         if vm.poll() is None:
             vm.terminate()

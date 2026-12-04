@@ -523,42 +523,72 @@ def verify_reboot_routing(snapshot, roles):
 
 
 def verify_security(reboot):
-    units = ('fail2ban.service', 'apt-daily.timer', 'apt-daily-upgrade.timer', 'systemd-resolved.service')
-    run('systemctl', 'is-enabled', *units)
-    run('systemctl', 'is-active', *units)
-    run('fail2ban-client', '-t')
+    units = (('Fail2ban', 'fail2ban.service'), ('APT', 'apt-daily.timer'),
+             ('APT', 'apt-daily-upgrade.timer'), ('DNS-over-TLS', 'systemd-resolved.service'))
+    for component, unit in units:
+        run('systemctl', 'is-enabled', unit, scenario=f'{component} {unit} is-enabled')
+        run('systemctl', 'is-active', unit, scenario=f'{component} {unit} is-active')
+    run('fail2ban-client', '-t', scenario='Fail2ban configuration')
     for key, expected in (('maxretry', b'5'), ('findtime', b'1800'), ('bantime', b'604800')):
-        assert run('fail2ban-client', 'get', 'sshd', key).stdout.strip() == expected
-    dump = run('fail2ban-client', '-d').stdout
-    assert b'nftables-multiport' in dump and b'2222' in dump
+        if run('fail2ban-client', 'get', 'sshd', key, scenario=f'Fail2ban sshd {key}').stdout.strip() != expected:
+            raise ProbeFailure(f'Fail2ban sshd {key} expected {expected.decode()}', inspect.currentframe().f_lineno, 1)
+    dump = run('fail2ban-client', '-d', scenario='Fail2ban effective configuration').stdout
+    for value in (b'nftables-multiport', b'2222'):
+        if value not in dump:
+            raise ProbeFailure(f'Fail2ban missing {value.decode()}', inspect.currentframe().f_lineno, 1)
     if not reboot:
         test_ip = '192.0.2.231'
-        run('fail2ban-client', 'set', 'sshd', 'banip', test_ip)
+        run('fail2ban-client', 'set', 'sshd', 'banip', test_ip, scenario='Fail2ban test ban')
         try:
-            nft = run('nft', 'list', 'ruleset').stdout
-            assert test_ip.encode() in nft and b'2222' in nft
+            nft = run('nft', 'list', 'ruleset', scenario='Fail2ban nft test ban').stdout
+            for value in (test_ip.encode(), b'2222'):
+                if value not in nft:
+                    raise ProbeFailure(f'Fail2ban nft missing {value.decode()}', inspect.currentframe().f_lineno, 1)
         finally:
-            run('fail2ban-client', 'set', 'sshd', 'unbanip', test_ip)
-        assert test_ip.encode() not in run('nft', 'list', 'ruleset').stdout
-    apt = run('apt-config', 'dump').stdout
+            run('fail2ban-client', 'set', 'sshd', 'unbanip', test_ip, scenario='Fail2ban test unban')
+        if test_ip.encode() in run('nft', 'list', 'ruleset', scenario='Fail2ban nft after unban').stdout:
+            raise ProbeFailure('Fail2ban nft test IP remains banned', inspect.currentframe().f_lineno, 1)
+    apt = run('apt-config', 'dump', scenario='APT effective configuration').stdout
     for item in (b'APT::Periodic::Enable "1"', b'APT::Periodic::Update-Package-Lists "1"',
                  b'APT::Periodic::Unattended-Upgrade "1"', b'Automatic-Reboot "true"',
                  b'Automatic-Reboot-WithUsers "true"', b'Automatic-Reboot-Time "03:30"',
                  b'origin=nginx,label=nginx,archive=stable'):
-        assert item in apt, item
-    apt_policy = run('apt-cache', 'policy', 'nginx').stdout
-    assert b'nginx.org/packages/' in apt_policy and b'o=nginx' in apt_policy and b'a=stable' in apt_policy
-    assert Path('/etc/apt/preferences.d/xray-auto-lite-nginx').read_text() == (
-        'Package: nginx\nPin: origin nginx.org\nPin-Priority: 900\n')
-    assert run('busctl', 'get-property', 'org.freedesktop.resolve1', '/org/freedesktop/resolve1',
-               'org.freedesktop.resolve1.Manager', 'DNSOverTLS').stdout.strip() == b's "yes"'
-    run('resolvectl', 'query', '--cache=no', 'debian.org')
-    run('getent', 'ahosts', 'debian.org')
+        if item not in apt:
+            raise ProbeFailure('APT missing ' + item.decode().replace('"', ''), inspect.currentframe().f_lineno, 1)
+    apt_policy = run('apt-cache', 'policy', scenario='APT global policy').stdout
+    source = re.search(rb'(?m)^\s*\d+ https://nginx\.org/packages/(?:ubuntu|debian) ([^/\s]+)/nginx [^\n]+\n\s*release ([^\r\n]+)', apt_policy)
+    if not source:
+        raise ProbeFailure('APT missing nginx.org/packages/ Stable release', inspect.currentframe().f_lineno, 1)
+    fields = source.group(2).split(b',')
+    for item in (b'o=nginx', b'a=stable', b'l=nginx', b'c=nginx'):
+        if item not in fields:
+            raise ProbeFailure('APT missing ' + item.decode(), inspect.currentframe().f_lineno, 1)
+    if b'n=' + source.group(1) not in fields:
+        raise ProbeFailure('APT missing matching codename', inspect.currentframe().f_lineno, 1)
+    package_policy = run('apt-cache', 'policy', 'nginx', scenario='APT nginx package policy').stdout
+    if b'https://nginx.org/packages/' not in package_policy:
+        raise ProbeFailure('APT nginx package source nginx.org/packages/', inspect.currentframe().f_lineno, 1)
+    try:
+        preferences = Path('/etc/apt/preferences.d/xray-auto-lite-nginx').read_text()
+    except FileNotFoundError:
+        raise ProbeFailure('APT nginx preferences missing', inspect.currentframe().f_lineno, 1) from None
+    if preferences != (
+            'Package: nginx\nPin: origin nginx.org\nPin-Priority: 900\n'):
+        raise ProbeFailure('APT nginx Pin-Priority 900', inspect.currentframe().f_lineno, 1)
+    if run('busctl', 'get-property', 'org.freedesktop.resolve1', '/org/freedesktop/resolve1',
+           'org.freedesktop.resolve1.Manager', 'DNSOverTLS', scenario='DNS-over-TLS mode').stdout.strip() != b's "yes"':
+        raise ProbeFailure('DNS-over-TLS expected yes', inspect.currentframe().f_lineno, 1)
+    run('resolvectl', 'query', '--cache=no', 'debian.org', scenario='DNS-over-TLS uncached query')
+    run('getent', 'ahosts', 'debian.org', scenario='DNS-over-TLS system query')
     swap = Path('/swapfile')
-    assert swap.is_file() and swap.stat().st_uid == 0 and swap.stat().st_mode & 0o777 == 0o600
-    assert swap.stat().st_size == 1024**3
-    assert any(line.split()[0] == '/swapfile' for line in Path('/proc/swaps').read_text().splitlines()[1:])
-    assert Path('/etc/fstab').read_text().splitlines().count('/swapfile none swap sw 0 0') == 1
+    if not swap.is_file() or swap.stat().st_uid != 0 or swap.stat().st_mode & 0o777 != 0o600:
+        raise ProbeFailure('swap /swapfile owner root mode 0600', inspect.currentframe().f_lineno, 1)
+    if swap.stat().st_size != 1024**3:
+        raise ProbeFailure('swap /swapfile expected 1 GiB', inspect.currentframe().f_lineno, 1)
+    if not any(line.split()[0] == '/swapfile' for line in Path('/proc/swaps').read_text().splitlines()[1:]):
+        raise ProbeFailure('swap /swapfile not active', inspect.currentframe().f_lineno, 1)
+    if Path('/etc/fstab').read_text().splitlines().count('/swapfile none swap sw 0 0') != 1:
+        raise ProbeFailure('swap fstab expected one entry', inspect.currentframe().f_lineno, 1)
 
 
 def verify_nginx_unattended_upgrade():

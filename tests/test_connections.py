@@ -279,6 +279,60 @@ print('followup received')
                     session.require('private', 'transport')
                 self.assertNotIn('secret-token', str(reported.exception))
 
+    def test_security_apt_metadata_and_safe_failure_diagnostics(self):
+        from unittest.mock import patch
+        probe = fixture('probe')
+        acceptance = fixture('acceptance')
+        apt = (b'APT::Periodic::Enable "1" APT::Periodic::Update-Package-Lists "1" '
+               b'APT::Periodic::Unattended-Upgrade "1" Automatic-Reboot "true" '
+               b'Automatic-Reboot-WithUsers "true" Automatic-Reboot-Time "03:30" '
+               b'origin=nginx,label=nginx,archive=stable')
+        global_policy = (b' 500 https://nginx.org/packages/ubuntu resolute/nginx amd64 Packages\n'
+                         b'     release o=nginx,a=stable,n=resolute,l=nginx,c=nginx,b=amd64\n')
+        package_policy = b'nginx:\n Candidate: 1.30.8\n 500 https://nginx.org/packages/ubuntu resolute/nginx amd64 Packages\n'
+        def verify(policy, package=package_policy):
+            def command(*args, **kwargs):
+                if args[:3] == ('fail2ban-client', 'get', 'sshd'):
+                    result = {'maxretry': b'5', 'findtime': b'1800', 'bantime': b'604800'}[args[3]]
+                elif args == ('fail2ban-client', '-d'):
+                    result = b'nftables-multiport 2222'
+                elif args == ('apt-config', 'dump'):
+                    result = apt
+                elif args == ('apt-cache', 'policy'):
+                    result = policy
+                elif args == ('apt-cache', 'policy', 'nginx'):
+                    result = package
+                else:
+                    result = b''
+                return subprocess.CompletedProcess(args, 0, result)
+            with patch.object(probe, 'run', side_effect=command), \
+                 patch.object(probe.Path, 'read_text', side_effect=RuntimeError('past metadata')):
+                probe.verify_security(True)
+        with self.assertRaisesRegex(RuntimeError, 'past metadata'):
+            verify(global_policy)
+        with self.assertRaises(probe.ProbeFailure) as failure:
+            verify(global_policy.replace(b'o=nginx', b'o=other'))
+        self.assertIn('o=nginx', failure.exception.scenario)
+        with self.assertRaises(probe.ProbeFailure) as failure:
+            verify(global_policy.replace(b'n=resolute', b'n=other'))
+        self.assertIn('codename', failure.exception.scenario)
+        with self.assertRaises(probe.ProbeFailure) as failure:
+            verify(global_policy, b'nginx: no nginx.org source')
+        self.assertIn('package source', failure.exception.scenario)
+        private = b'secret-token\nLITE probe failure: scenario=APT missing o=nginx line=549 exit=1\n'
+        install_output = b'Security APT: FAILED: secret-token\n'
+        summary = acceptance.installer_failure(install_output)
+        self.assertIn('APT=FAILED', summary)
+        self.assertNotIn('secret-token', summary)
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(acceptance, 'WORK', Path(tmp)), \
+                 patch.object(acceptance, 'ssh', return_value=subprocess.CompletedProcess([], 1, b'', private)):
+                with self.assertRaises(RuntimeError) as reported:
+                    acceptance.require('private', 'security', security_output=install_output)
+                self.assertIn('o=nginx', str(reported.exception))
+                self.assertIn('APT=FAILED', str(reported.exception))
+                self.assertNotIn('secret-token', str(reported.exception))
+
     def test_reboot_rechecks_saved_subscription_bytes(self):
         import base64
         import json
