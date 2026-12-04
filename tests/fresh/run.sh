@@ -49,12 +49,13 @@ phase_started=$SECONDS
 kernel=$(find /boot -maxdepth 1 -name 'vmlinuz-*-generic' -type f | sort -V | tail -1)
 version=${kernel##*/vmlinuz-}
 test -n "$version"
+if [[ -n ${LITE_KERNEL_CACHE:-} ]]; then
 kernel_inputs=$( {
     sha256sum "$kernel"
     find "/lib/modules/$version" /etc/initramfs-tools -type f -printf '%p %s %T@\n' | sort
 } | sha256sum | cut -d' ' -f1)
 tools_id=${LITE_TOOLS_IMAGE_ID:-unknown}
-cache=${LITE_KERNEL_CACHE:-/lite-kernel-cache}
+cache=$LITE_KERNEL_CACHE
 kernel_key=$(printf '%s\n%s\n%s\n' "$tools_id" "$version" "$kernel_inputs" | sha256sum | cut -c1-24)
 mkdir -p "$cache"
 kernel_cache="$cache/$kernel_key"
@@ -75,7 +76,13 @@ else
     cp "$kernel_cache/initrd" "$work/initrd"
     printf 'Kernel cache: MISS (%s)\n' "$kernel_key"
 fi
+exec 8>&-
 chmod 0644 "$work/initrd" "$work/kernel"
+else
+    sudo mkinitramfs -o "$work/initrd" "$version"
+    sudo cp "$kernel" "$work/kernel"
+    sudo chmod 0644 "$work/initrd" "$work/kernel"
+fi
 printf 'Kernel preparation duration: %ss\n' "$((SECONDS - phase_started))"
 ssh-keygen -q -t ed25519 -N '' -f "$work/ssh"
 mkdir "$work/pebble"

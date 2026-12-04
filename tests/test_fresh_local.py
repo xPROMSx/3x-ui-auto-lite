@@ -1,6 +1,10 @@
 """Local Fresh runner contracts: cache publication and matrix failure handling."""
 from pathlib import Path
 import unittest
+import subprocess
+import tempfile
+import os
+import fcntl
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNNER = ROOT / 'tests/fresh/run-local.sh'
@@ -49,3 +53,24 @@ class FreshLocalRunner(unittest.TestCase):
         self.assertIn('"ubuntu:24.04 reality compatibility"', source)
         self.assertIn('"ubuntu:26.04 both compatibility"', source)
         self.assertIn('"debian:13 xhttp clean"', source)
+
+    def test_hosted_kernel_preparation_uses_sudo_without_cache(self):
+        source = (ROOT / 'tests/fresh/run.sh').read_text()
+        section = source[source.index('if [[ -n ${LITE_KERNEL_CACHE:-} ]]; then'):source.index("printf 'Kernel preparation duration:")]
+        with tempfile.TemporaryDirectory() as folder:
+            env = dict(os.environ, WORK=folder)
+            env.pop('LITE_KERNEL_CACHE', None)
+            command = "work=$WORK; version=test; kernel=$WORK/source; touch $kernel; sudo() { printf '%s\\n' \"$1\" >> $work/calls; case $1 in mkinitramfs) touch $work/initrd;; cp) cp \"$2\" \"$3\";; chmod) chmod \"${@:2}\";; esac; }; " + section
+            result = subprocess.run(['bash', '-ec', command], env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((Path(folder) / 'calls').read_text().splitlines(), ['mkinitramfs', 'cp', 'chmod'])
+
+    def test_kernel_cache_lock_released_after_preparation(self):
+        source = (ROOT / 'tests/fresh/run.sh').read_text()
+        section = source[source.index('kernel_inputs=$( {'):source.index("printf 'Kernel preparation duration:")]
+        section = section[:section.rfind('else\n    sudo mkinitramfs')]
+        with tempfile.TemporaryDirectory() as folder:
+            env = dict(os.environ, LITE_KERNEL_CACHE=folder, WORK=folder)
+            command = "work=$WORK; version=test; kernel=$WORK/source; touch $kernel; find() { :; }; mkinitramfs() { touch \"$2\"; }; " + section + "flock -n $cache/$kernel_key.lock true"
+            result = subprocess.run(['bash', '-ec', command], env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
