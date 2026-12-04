@@ -38,7 +38,7 @@ trap 'rm -rf -- "$source_dir"' EXIT
 git archive --format=tar.gz "$sha" > "$source_dir/source.tar.gz"
 printf '%s\n' "$sha" > "$source_dir/sha"
 printf 'Local Fresh commit: %s\n' "$sha"
-docker run --rm --device=/dev/kvm \
+docker run --rm --device=/dev/kvm -w /workspace \
     -v "$workspace:/workspace:ro" -v "$source_dir:/lite-source:ro" \
     -v "$cache:/lite-cache" -v "$fixture_cache:/lite-fixtures:ro" \
     -v /etc/ssl/certs/ca-certificates.crt:/etc/ssl/certs/ca-certificates.crt:ro \
