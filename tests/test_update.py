@@ -137,6 +137,27 @@ class Update(unittest.TestCase):
                         raise RuntimeError('failure')
             systemctl.assert_called_once_with('restart', runtime.SERVICE)
 
+    def test_rollback_restores_an_untouched_service_that_stopped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            live = root / 'config'
+            live.write_text('before')
+            running = {'nginx.service': True, runtime.SERVICE: True}
+            real = subprocess.run
+            def command(args, **kwargs):
+                if args[0] == 'systemctl':
+                    return subprocess.CompletedProcess(args, 0)
+                return real(args, **kwargs)
+            with patch.object(runtime, 'active', side_effect=lambda name: running[name]), \
+                 patch.object(runtime, 'systemctl') as systemctl, \
+                 patch.object(runtime.subprocess, 'run', side_effect=command):
+                with self.assertRaises(RuntimeError):
+                    with runtime.applying(root, [live], ('nginx.service', runtime.SERVICE),
+                                          verify_rollback=lambda _before: None, changed_services=set()):
+                        running['nginx.service'] = False
+                        raise RuntimeError('failure')
+            systemctl.assert_called_once_with('restart', 'nginx.service')
+
     def test_unverified_rollback_keeps_private_recovery_directory(self):
         from contextlib import redirect_stderr
         import io

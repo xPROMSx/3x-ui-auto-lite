@@ -150,9 +150,17 @@ def applying(stage, paths, services=('nginx.service', SERVICE, 'certbot.timer'),
                 if verify_rollback is None:
                     action = 'enable' if enabled else 'disable'
                     restore(f'{action} {name}', systemctl, action, name)
-                elif changed_services is not None and name not in changed_services:
-                    continue
+                else:
+                    try:
+                        current = active(name)
+                    except OSError as error:
+                        failures.append(f'inspect {name}')
+                        print(f'XRAY AUTO LITE rollback: inspect {name}: {type(error).__name__}', file=sys.stderr)
+                        continue
+                    if changed_services is not None and name not in changed_services and current == running:
+                        continue
                 action = ('reload' if running and name == 'nginx.service' and verify_rollback is not None
+                          and current
                           else 'restart' if running else 'stop')
                 restore(f'{action} {name}', systemctl, action, name)
         if verify_rollback is not None:
