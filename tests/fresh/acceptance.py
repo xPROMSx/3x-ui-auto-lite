@@ -285,7 +285,7 @@ def main():
             'xhttp': ('2', ['xhttp.lite.example']),
         }[profile]
         initial = ('\n'.join(['1', '1', choice, *names, 'Y']) + '\n').encode()
-        command = 'NO_COLOR=1 XRAY_AUTO_REF=' + shlex.quote(sha) + ' bash /root/lite/xray-latest.sh'
+        command = 'umask 077; NO_COLOR=1 XRAY_AUTO_REF=' + shlex.quote(sha) + ' bash /root/lite/xray-latest.sh'
         with duration('Installation and manager'):
             try:
                 result = manager_session(ssh_args(command, tty=True), initial, timeout=720)
@@ -307,6 +307,9 @@ def main():
         if len(urls) != 6 or urls[:3] != urls[3:]:
             raise RuntimeError('interactive installer: subscription URLs missing or changed')
         print('interactive installer: PASS', flush=True)
+        require("test \"$(stat -c '%a:%U:%G' /var/www)\" = 755:root:root && "
+                "test \"$(stat -c '%a:%U:%G' /var/www/xray-auto-lite-acme)\" = 755:root:root",
+                'public ACME webroot permissions')
         with duration('Checks (including APT)'):
             require(f'python3 /root/lite/probe.py verify {profile} {sha} {mode}', 'TLS, firewall, transports and renewal',
                     timeout=900, input=b'\n'.join(links[:len(names)] + urls[:3]) + b'\n', security_output=output)
