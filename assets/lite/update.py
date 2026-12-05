@@ -137,7 +137,6 @@ def update(source, sha, language, stage, manager_version='(dev)'):
     def phase(en, russian):
         label = russian if ru else en
         title(label.upper())
-        step(label)
     phase('Preparation', 'Подготовка')
     state_file = STATE / 'state.json'
     if not state_file.is_file():

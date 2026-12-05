@@ -15,7 +15,7 @@ import tempfile
 import time
 
 from runtime import active, remove, run, systemctl, write
-from ui import error as ui_error, ok, step, warn
+from ui import paint, step, warn
 
 DOT_SERVERS = ('1.1.1.1#one.one.one.one', '1.0.0.1#one.one.one.one',
                '8.8.8.8#dns.google', '8.8.4.4#dns.google')
@@ -369,11 +369,10 @@ def configure(apt, ssh_ports, language):
             if language == 'ru':
                 result = {'configured': 'настроено', 'existing SSH jail preserved': 'существующий SSH jail сохранён',
                           'existing swap preserved': 'существующая подкачка сохранена'}.get(result, result)
-            ok(f'{name}: {result}')
-            print(f'Security {name}: {result}' if language == 'en' else f'Безопасность {name}: {result}', flush=True)
+            print(paint(f'Security {name}: {result}' if language == 'en' else f'Безопасность {name}: {result}',
+                        '32;1'), flush=True)
         except Exception as error:
             failed = True
-            ui_error(f'{name}: {error}')
-            print(f'Security {name}: FAILED: {error}' if language == 'en' else
-                  f'Безопасность {name}: ОШИБКА: {error}', flush=True)
+            print(paint(f'Security {name}: FAILED: {error}' if language == 'en' else
+                        f'Безопасность {name}: ОШИБКА: {error}', '31;1'), flush=True)
     return not failed

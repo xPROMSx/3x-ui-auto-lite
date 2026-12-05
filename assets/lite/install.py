@@ -75,29 +75,27 @@ class DownloadError(RuntimeError):
                 'http_status': self.http_status, 'category': self.category}
 
 
-def download(url, path, component=None):
+def download(url, path, component=None, resolve_redirect=False):
     component = component or path.name
     try:
         status = run('curl', '-q', '-fsSL', '--retry', '2', '--retry-max-time', '60',
-                     '--connect-timeout', '15', '--max-time', '180', '--write-out', '%{http_code}',
+                     '--connect-timeout', '15', '--max-time', '180', '--write-out',
+                     '%{http_code}\n%{url_effective}' if resolve_redirect else '%{http_code}',
                      '-o', path, url, capture=True, capture_error=True,
                      label=f'Download {component}')
     except CommandError as error:
-        match = re.fullmatch(r'[0-9]{3}', error.output or '')
-        http_status = int(match.group()) if match and int(match.group()) else None
+        match = re.match(r'([0-9]{3})', error.output or '')
+        http_status = int(match.group(1)) if match and int(match.group(1)) else None
         raise DownloadError(component, error.returncode, http_status) from None
-    if not re.fullmatch(r'[0-9]{3}', status or ''):
+    match = re.match(r'([0-9]{3})(?:\n(.*))?', status or '')
+    if not match:
         raise DownloadError(component, 0, None)
+    return match.group(2) if resolve_redirect else None
 
 
 def download_geodata(destination):
-    try:
-        effective = run('curl', '-q', '-fsSL', '--connect-timeout', '15', '--max-time', '180',
-                        '--write-out', '%{url_effective}', '-o', os.devnull,
-                        'https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest',
-                        capture=True, capture_error=True, label='Resolve geodata release')
-    except CommandError as error:
-        raise DownloadError('geodata release', error.returncode, None) from None
+    effective = download('https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest',
+                         Path(os.devnull), component='geodata release', resolve_redirect=True)
     match = re.fullmatch(r'https://github\.com/Loyalsoldier/v2ray-rules-dat/releases/tag/([A-Za-z0-9][A-Za-z0-9._-]*)', effective or '')
     tag = match.group(1) if match else None
     if not tag:
@@ -133,7 +131,7 @@ def extract_xray(archive, destination):
 
 def apt(*args):
     print(f'LITE phase: APT {args[0]}', flush=True)
-    step('Установка пакетов' if args[0] == 'install' else 'Обновление индексов пакетов')
+    step('Install packages' if args[0] == 'install' else 'Refresh package indexes')
     run('apt-get', '-o', 'DPkg::Lock::Timeout=300', '-o', 'Acquire::Retries=3',
         '-o', 'APT::Update::Error-Mode=any', '-o', 'DPkg::Options::=--force-confold',
         *args, env={**os.environ, 'DEBIAN_FRONTEND': 'noninteractive', 'NEEDRESTART_MODE': 'l'},
