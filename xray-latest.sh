@@ -274,6 +274,7 @@ install_stack() (
     done
     # The manager keeps its terminal input. The install subshell has no more prompts.
     exec </dev/null
+    umask 022
     printf '\nLITE phase: operation lock\n'
     acquire_stack_lock || return
     if ! command -v curl >/dev/null || ! command -v python3 >/dev/null ||
