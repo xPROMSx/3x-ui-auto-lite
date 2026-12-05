@@ -92,6 +92,9 @@ def tls(domain, *, h2=False):
         reason = error.reason if error.reason and re.fullmatch(r'[A-Z0-9_]+', error.reason) else 'unknown'
         code = getattr(error, 'verify_code', 1)
         raise ProbeFailure(f'TLS handshake {reason}', inspect.currentframe().f_back.f_lineno, code) from None
+    except OSError as error:
+        raise ProbeFailure('TLS connection failure', inspect.currentframe().f_back.f_lineno,
+                           error.errno or 1) from None
 
 
 def verify_twpm_sni_route():
