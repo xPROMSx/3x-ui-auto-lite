@@ -177,7 +177,10 @@ class InstallFailures(unittest.TestCase):
                 check.check_site = lambda path: ([], None, None)
                 stack.enter_context(patch.dict(sys.modules, {'generate': generate, 'check': check}))
                 if security_ok:
-                    install.install(source, 'a' * 40, {'xhttp': 'x.example.test'}, 'en', stage, security=selected)
+                    install.install(source, 'a' * 40, {'xhttp': 'x.example.test'}, 'en', stage, security=selected, manager_version='v1.2.3')
+                    manager = values['MANAGER'].read_text()
+                    self.assertIn("MANAGER_VERSION='v1.2.3'", manager)
+                    self.assertIn('PROJECT_REF="${XRAY_AUTO_REF:-latest}"', manager)
                 else:
                     with self.assertRaisesRegex(RuntimeError, 'proxy remains installed'):
                         install.install(source, 'a' * 40, {'xhttp': 'x.example.test'}, 'en', stage, security=selected)

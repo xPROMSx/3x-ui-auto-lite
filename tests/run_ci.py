@@ -9,6 +9,7 @@ import unittest
 SUITES = {
     'nonroot': (
         'test_foundation.Foundation',
+        'test_release.Release',
         'test_connections.Connections',
         'test_lite_config.LiteConfig',
         'test_install_failures.InstallFailures',

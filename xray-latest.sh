@@ -21,16 +21,22 @@ ui_text() {
 
 msg_color_enabled() { [[ -t 1 && ${TERM:-dumb} != dumb && ! ${NO_COLOR+x} ]]; }
 
-msg_inf() { if msg_color_enabled; then printf '\e[1;36m%s\e[0m\n' "$1"; else printf '%s\n' "$1"; fi; }
+msg_inf() { if msg_color_enabled; then printf '\e[1;38;5;166m%s\e[0m\n' "$1"; else printf '%s\n' "$1"; fi; }
 
 msg_err() { if msg_color_enabled; then printf '\e[1;31m%s\e[0m\n' "$1"; else printf '%s\n' "$1"; fi; }
 
 ui_rule() {
-    printf '%s\n' '------------------------------------------------------------'
+    if msg_color_enabled; then printf '\e[38;5;166m%s\e[0m\n' '------------------------------------------------------------'
+    else printf '%s\n' '------------------------------------------------------------'; fi
+}
+
+ui_frame() {
+    if msg_color_enabled; then printf '\e[38;5;166m%s\e[0m\n' '============================================================'
+    else printf '%s\n' '============================================================'; fi
 }
 
 ui_title() {
-    printf '\n%s\n' '============================================================'
+    printf '\n'; ui_frame
     if [[ ${3:-} == centered ]]; then
         local title=$1 line centered
         while [[ -n $title ]]; do
@@ -43,7 +49,7 @@ ui_title() {
         msg_inf "  $1"
     fi
     if [[ ${2:-0} == 1 ]]; then ui_back '      © xPROMSx · github.com/xPROMSx/Xray-Auto-Lite'; fi
-    printf '%s\n\n' '============================================================'
+    ui_frame; printf '\n'
 }
 
 ui_header() {
@@ -79,7 +85,8 @@ select_language() {
 }
 
 # Sourcing this file never installs packages, changes services or accesses the network.
-PROJECT_REF="${XRAY_AUTO_REF:-main}"
+PROJECT_REF="${XRAY_AUTO_REF:-latest}"
+PROJECT_VERSION='(dev)'
 PROJECT_STABLE_TAG_PATTERN='v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
 LITE_STATE_DIR=/etc/xray-auto-lite
 LITE_RUN_DIR=/run/xray-auto-lite
@@ -87,9 +94,25 @@ GITHUB_RAW=
 
 pin_project_source() {
     local revision=$PROJECT_REF response
+    PROJECT_VERSION='(dev)'
+    if [[ $revision == latest ]]; then
+        response=$(curl -q -fsSL --connect-timeout 10 --max-time 30 \
+            "https://api.github.com/repos/xPROMSx/Xray-Auto-Lite/releases/latest") || {
+            msg_err 'Cannot obtain the latest stable LITE release.'; return 1;
+        }
+        revision=$(printf '%s' "$response" | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])' 2>/dev/null) || {
+            msg_err 'Invalid latest LITE release response.'; return 1;
+        }
+        if [[ ! $revision =~ ^$PROJECT_STABLE_TAG_PATTERN$ ]]; then
+            msg_err 'Invalid latest LITE release tag.'; return 1
+        fi
+    elif [[ $revision =~ ^[a-fA-F0-9]{40}$ && ! ${XRAY_AUTO_REF+x} && $MANAGER_VERSION != '(dev)' ]]; then
+        PROJECT_VERSION=$MANAGER_VERSION
+    fi
+    if [[ $revision =~ ^$PROJECT_STABLE_TAG_PATTERN$ ]]; then PROJECT_VERSION=$revision; fi
     if [[ "$revision" != main && ! "$revision" =~ ^[a-fA-F0-9]{40}$ &&
           ! "$revision" =~ ^$PROJECT_STABLE_TAG_PATTERN$ ]]; then
-        msg_err 'Invalid XRAY_AUTO_REF: use main, an exact 40-hex commit SHA, or a stable vMAJOR.MINOR.PATCH tag.'
+        msg_err 'Invalid XRAY_AUTO_REF: use latest, main, an exact 40-hex commit SHA, or a stable vMAJOR.MINOR.PATCH tag.'
         return 1
     fi
     if [[ ! "$revision" =~ ^[a-fA-F0-9]{40}$ ]]; then
@@ -266,7 +289,7 @@ install_stack() (
     stage=$(mktemp -d) || return
     trap 'rm -rf -- "$stage"' EXIT
     download_project_source "$stage" || return
-    python3 "$stage/assets/lite/install.py" "$PROJECT_REF" "$UI_LANG" "--security=$security" "${domains[@]}"
+    python3 "$stage/assets/lite/install.py" "$PROJECT_REF" "$UI_LANG" "--manager-version=$PROJECT_VERSION" "--security=$security" "${domains[@]}"
 )
 
 update_stack() (
@@ -283,7 +306,7 @@ update_stack() (
     stage=$(mktemp -d) || { ui_text 'FAILED before application.\n' 'ОШИБКА до применения.\n'; return 1; }
     trap 'rm -rf -- "$stage"' EXIT
     download_project_source "$stage" || { ui_text 'FAILED before application.\n' 'ОШИБКА до применения.\n'; return 1; }
-    python3 "$stage/assets/lite/update.py" "$PROJECT_REF" "$UI_LANG"
+    python3 "$stage/assets/lite/update.py" "$PROJECT_REF" "$UI_LANG" "$PROJECT_VERSION"
 )
 
 manager_menu() {
