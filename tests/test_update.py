@@ -142,9 +142,18 @@ class Update(unittest.TestCase):
             self.assertEqual(live.read_text(), 'before')
 
     def test_apply_preserves_client_state_and_disabled_subscription(self):
+        self.apply_fixture(replace_binary=False)
+
+    def test_apply_replaces_binary_only_after_archive_checksum_verification(self):
+        self.apply_fixture(replace_binary=True)
+
+    def apply_fixture(self, replace_binary):
         from contextlib import ExitStack
+        import hashlib
         from types import ModuleType, SimpleNamespace
+        import zipfile
         import clients
+        import install
         from config import xray_config
 
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
@@ -185,7 +194,17 @@ class Update(unittest.TestCase):
                 stack.enter_context(patch.object(update, name, path))
             stack.enter_context(patch.object(clients, 'SUBSCRIPTION_ROOT', subroot))
             stack.enter_context(patch.object(update.os, 'chown'))
-            stack.enter_context(patch.object(update, 'installed_version', return_value=update.VERSION.removeprefix('v')))
+            stack.enter_context(patch.object(update, 'installed_version', return_value=
+                                'old-version' if replace_binary else update.VERSION.removeprefix('v')))
+            archive = root / 'fixture.zip'
+            with zipfile.ZipFile(archive, 'w') as package:
+                for name in ('xray', 'geoip.dat', 'geosite.dat'):
+                    package.writestr(name, 'verified ' + name)
+            digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+            stack.enter_context(patch.object(install, 'SHA256', digest))
+            def download(_url, destination, **_kwargs):
+                destination.write_bytes(archive.read_bytes())
+            fetched = stack.enter_context(patch.object(update, 'download', side_effect=download))
             def geodata(payload):
                 for name in ('geoip.dat', 'geosite.dat'):
                     (payload / name).write_text('new ' + name)
@@ -222,3 +241,5 @@ class Update(unittest.TestCase):
             self.assertFalse((subroot / ('b' * 48)).exists())
             self.assertEqual((locations['LIB'] / 'geoip.dat').read_text(), 'new geoip.dat')
             self.assertEqual((locations['LIB'] / 'geosite.dat').read_text(), 'new geosite.dat')
+            self.assertEqual((locations['LIB'] / 'xray').read_text(), 'verified xray' if replace_binary else 'old')
+            self.assertEqual(fetched.call_count, int(replace_binary))
