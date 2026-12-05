@@ -15,6 +15,7 @@ import tempfile
 import time
 
 from runtime import active, remove, run, systemctl, write
+from ui import error as ui_error, ok, step, warn
 
 DOT_SERVERS = ('1.1.1.1#one.one.one.one', '1.0.0.1#one.one.one.one',
                '8.8.8.8#dns.google', '8.8.4.4#dns.google')
@@ -235,8 +236,8 @@ def configure_fail2ban(apt, ssh_ports, language):
     methods = policy.get('authenticationmethods', 'any')
     if (methods == 'any' or any(m in methods for m in ('password', 'keyboard-interactive'))) and (
             policy.get('passwordauthentication') == 'yes' or policy.get('kbdinteractiveauthentication') == 'yes'):
-        print('ВНИМАНИЕ: разрешён вход SSH по паролю; политика SSH не изменена.' if language == 'ru' else
-              'WARNING: SSH password authentication is enabled; SSH policy was not changed.', flush=True)
+        warn('Разрешён вход SSH по паролю; политика SSH не менялась.' if language == 'ru' else
+             'SSH password authentication is enabled; SSH policy was not changed.')
     if not JAIL.exists() and active('fail2ban.service'):
         status = subprocess.run(['fail2ban-client', 'status', 'sshd'], stdout=subprocess.DEVNULL,
                                 stderr=subprocess.DEVNULL)
@@ -357,18 +358,22 @@ def configure_swap():
 
 def configure(apt, ssh_ports, language):
     failed = False
+    print('УСИЛЕНИЕ БЕЗОПАСНОСТИ' if language == 'ru' else 'ENHANCED SECURITY', flush=True)
     for name, operation in (('Fail2ban', lambda: configure_fail2ban(apt, ssh_ports, language)),
                             ('APT', lambda: configure_apt(apt)),
                             ('DNS-over-TLS', lambda: configure_dns(apt)),
                             ('swap', configure_swap)):
         try:
+            step(name)
             result = operation() or 'configured'
             if language == 'ru':
                 result = {'configured': 'настроено', 'existing SSH jail preserved': 'существующий SSH jail сохранён',
                           'existing swap preserved': 'существующая подкачка сохранена'}.get(result, result)
+            ok(f'{name}: {result}')
             print(f'Security {name}: {result}' if language == 'en' else f'Безопасность {name}: {result}', flush=True)
         except Exception as error:
             failed = True
+            ui_error(f'{name}: {error}')
             print(f'Security {name}: FAILED: {error}' if language == 'en' else
                   f'Безопасность {name}: ОШИБКА: {error}', flush=True)
     return not failed

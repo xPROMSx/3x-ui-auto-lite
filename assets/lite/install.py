@@ -27,6 +27,7 @@ from connections import links, subscription_urls, SUBSCRIPTION_ROOT
 from clients import initialize_subscriptions
 from runtime import (CommandError, run, write, active, systemctl, remove, wait_xray, applying,
                      LIB, STATE, RUNTIME, UNIT, TMPFILES, SOCKET_DIR, SERVICE, check_xray)
+from ui import error as ui_error, ok, step, title, warn
 
 VERSION = 'v26.11.9'
 ARCHIVE = 'Xray-linux-64.zip'
@@ -90,11 +91,16 @@ def download(url, path, component=None):
 
 
 def download_geodata(destination):
-    release = destination / 'geodata-release.json'
-    download('https://api.github.com/repos/Loyalsoldier/v2ray-rules-dat/releases/latest', release)
-    metadata = json.loads(release.read_text())
-    tag = metadata.get('tag_name') if isinstance(metadata, dict) else None
-    if not isinstance(tag, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', tag):
+    try:
+        effective = run('curl', '-q', '-fsSL', '--connect-timeout', '15', '--max-time', '180',
+                        '--write-out', '%{url_effective}', '-o', os.devnull,
+                        'https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest',
+                        capture=True, capture_error=True, label='Resolve geodata release')
+    except CommandError as error:
+        raise DownloadError('geodata release', error.returncode, None) from None
+    match = re.fullmatch(r'https://github\.com/Loyalsoldier/v2ray-rules-dat/releases/tag/([A-Za-z0-9][A-Za-z0-9._-]*)', effective or '')
+    tag = match.group(1) if match else None
+    if not tag:
         raise ValueError(f'Geodata release: invalid tag {tag!r}')
     base = f'https://github.com/Loyalsoldier/v2ray-rules-dat/releases/download/{tag}'
     for name in ('geoip.dat', 'geosite.dat'):
@@ -109,7 +115,6 @@ def download_geodata(destination):
             raise RuntimeError(f'Geodata {tag} {name}: SHA256 mismatch')
         data.chmod(0o644)
         checksum.unlink()
-    release.unlink()
     print(f'LITE geodata: Loyalsoldier {tag} (SHA256 verified)', flush=True)
     return tag
 
@@ -128,6 +133,7 @@ def extract_xray(archive, destination):
 
 def apt(*args):
     print(f'LITE phase: APT {args[0]}', flush=True)
+    step('Установка пакетов' if args[0] == 'install' else 'Обновление индексов пакетов')
     run('apt-get', '-o', 'DPkg::Lock::Timeout=300', '-o', 'Acquire::Retries=3',
         '-o', 'APT::Update::Error-Mode=any', '-o', 'DPkg::Options::=--force-confold',
         *args, env={**os.environ, 'DEBIAN_FRONTEND': 'noninteractive', 'NEEDRESTART_MODE': 'l'},
@@ -384,7 +390,10 @@ def tmpfiles_content(nginx_group):
 
 
 def install(source, sha, domains, language, stage, security=False, manager_version='(dev)'):
+    ru = language == 'ru'
     print('LITE phase: Xray archive', flush=True)
+    title('УСТАНОВКА XRAY AUTO LITE' if ru else 'XRAY AUTO LITE INSTALLATION')
+    step('Загрузка и проверка Xray' if ru else 'Download and verify Xray')
     artifact = stage / ARCHIVE
     download(f'https://github.com/XTLS/Xray-core/releases/download/{VERSION}/{ARCHIVE}', artifact,
              component='Xray archive')
@@ -426,10 +435,11 @@ def install(source, sha, domains, language, stage, security=False, manager_versi
         nginx_source = NGINX_MAIN.read_text()
     workers = re.search(r'(?m)^\s*user\s+([^\s;]+)(?:\s+([^\s;]+))?\s*;', nginx_source)
     nginx_group = (workers[2] or workers[1]) if workers else 'nginx'
+    step('Настройка UFW' if ru else 'Configure UFW')
     print('LITE phase: UFW', flush=True)
     if not firewall():
-        print('ВНИМАНИЕ: порт SSH не подтверждён. UFW не включён автоматически.' if language == 'ru' else
-              'WARNING: SSH port could not be confirmed. UFW was not enabled automatically.', file=sys.stderr)
+        warn('Порт SSH не подтверждён. UFW автоматически не включён.' if ru else
+             'SSH port could not be confirmed. UFW was not enabled automatically.', sys.stderr)
 
     try:
         user = pwd.getpwnam(WORKER)
@@ -441,6 +451,7 @@ def install(source, sha, domains, language, stage, security=False, manager_versi
         directory.mkdir(exist_ok=True)
         os.chown(directory, 0, 0)
         directory.chmod(0o755)
+    step('Подготовка ACME и установка стека' if ru else 'Prepare ACME and install the stack')
     print('LITE phase: ACME webroot', flush=True)
     ACME.mkdir(mode=0o755, parents=True, exist_ok=True)
     legacy = legacy_nginx_paths()
@@ -469,6 +480,7 @@ def install(source, sha, domains, language, stage, security=False, manager_versi
         write(RUNTIME / 'config.json', runtime.read_text(), 0o640)
         os.chown(RUNTIME / 'config.json', 0, user.pw_gid)
         service_files('xhttp' in domains, nginx_group)
+        step('Запуск и проверка Xray' if ru else 'Start and verify Xray')
         print('LITE phase: Xray systemd', flush=True)
         systemctl('enable', '--now', SERVICE)
         wait_xray(domains)
@@ -476,7 +488,7 @@ def install(source, sha, domains, language, stage, security=False, manager_versi
         STATE.mkdir(mode=0o700, exist_ok=True)
         STATE.chmod(0o700)
         write(STATE / 'state.json', state_file.read_text(), 0o600)
-        for module in ('config.py', 'connections.py', 'runtime.py', 'clients.py', 'security.py'):
+        for module in ('config.py', 'connections.py', 'runtime.py', 'clients.py', 'security.py', 'ui.py'):
             write(LIB / module, (source / 'assets/lite' / module).read_text())
         initialize_subscriptions(state, grp.getgrnam(nginx_group).gr_gid)
         write(MANAGER, render((source / 'xray-latest.sh').read_text(), manager_version), 0o755)
@@ -491,11 +503,18 @@ def install(source, sha, domains, language, stage, security=False, manager_versi
         print('Дополнительная безопасность не включена.' if language == 'ru' else
               'Enhanced Security was not selected.', flush=True)
     default = state['clients'][0]
-    print('\n'.join(links(state, default)))
+    print()
+    title('ПОДКЛЮЧЕНИЯ' if ru else 'CONNECTIONS')
+    for role, uri in zip((role for role in ('reality', 'xhttp') if role in state), links(state, default)):
+        print('  VLESS REALITY Vision' if role == 'reality' else '  VLESS XHTTP + TLS')
+        print(f'  {uri}')
     for name, url in subscription_urls(state, default).items():
-        print(f'{name}: {url}')
+        label = {'raw.txt': 'RAW', 'xray.json': 'Xray JSON', 'clash.yaml': 'Clash'}.get(name, name)
+        print(f'  {label} subscription' if not ru else f'  Подписка {label}')
+        print(f'  {url}')
     if not security_ok:
         raise RuntimeError('Enhanced Security: one or more components failed; the proxy remains installed')
+    ok('Установка завершена.' if ru else 'Installation completed.')
 
 
 def main():
@@ -521,6 +540,7 @@ def main():
                    'errno': getattr(error, 'errno', None), 'exit': getattr(error, 'returncode', None)}
         if isinstance(error, DownloadError):
             failure['download'] = error.diagnostic()
+        ui_error('Установка завершилась ошибкой.' if args.language == 'ru' else 'Installation failed.', sys.stderr)
         print(f'LITE failure: {json.dumps(failure)}', file=sys.stderr)
         print(f'XRAY AUTO LITE: {error}', file=sys.stderr)
         return 1

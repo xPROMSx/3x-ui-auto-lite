@@ -209,28 +209,56 @@ class InstallFailures(unittest.TestCase):
             urls = []
             def download(url, target):
                 urls.append(url)
-                if url.endswith('/latest'):
-                    target.write_text(json.dumps({'tag_name': '202612032204'}))
-                elif url.endswith('.sha256sum'):
+                if url.endswith('.sha256sum'):
                     name = target.name.removesuffix('.sha256sum')
                     digest = hashlib.sha256(name.encode()).hexdigest()
                     target.write_text(f'{digest}  {name}\n')
                 else:
                     target.write_bytes(target.name.encode())
-            with patch.object(install, 'download', side_effect=download):
+            def resolve(*args, **kwargs):
+                return 'https://github.com/Loyalsoldier/v2ray-rules-dat/releases/tag/202612032204'
+            with patch.object(install, 'download', side_effect=download), patch.object(install, 'run', side_effect=resolve):
                 self.assertEqual(install.download_geodata(stage), '202612032204')
-            self.assertEqual(len(urls), 5)
-            self.assertTrue(all('/202612032204/' in url for url in urls[1:]))
+            self.assertEqual(len(urls), 4)
+            self.assertTrue(all('/202612032204/' in url for url in urls))
             def corrupt(url, target):
                 download(url, target)
                 if target.name == 'geoip.dat':
                     target.write_bytes(b'corrupt')
-            with patch.object(install, 'download', side_effect=corrupt):
+            with patch.object(install, 'download', side_effect=corrupt), patch.object(install, 'run', side_effect=resolve):
                 with self.assertRaisesRegex(RuntimeError, 'geoip.dat.*SHA256'):
                     install.download_geodata(stage)
-            with patch.object(install, 'download', side_effect=lambda url, target: target.write_text('{}')):
+            with patch.object(install, 'download', side_effect=lambda url, target: target.write_text('{}')), \
+                 patch.object(install, 'run', return_value='https://github.com/Loyalsoldier/v2ray-rules-dat/releases/tag/not%20a%20tag'):
                 with self.assertRaisesRegex(ValueError, 'release.*tag'):
                     install.download_geodata(stage)
+
+    def test_geodata_latest_uses_redirect_tag_without_rest_api(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp)
+            calls = []
+            def download(url, target, component=None):
+                calls.append(url)
+                if url.endswith('.sha256sum'):
+                    name = target.name.removesuffix('.sha256sum')
+                    target.write_text(f'{hashlib.sha256(name.encode()).hexdigest()}  {name}\n')
+                else:
+                    target.write_bytes(target.name.encode())
+            def command(*args, **kwargs):
+                if args[0] == 'curl':
+                    calls.append(args[-1])
+                    if args[-1].endswith('/releases/latest'):
+                        return 'https://github.com/Loyalsoldier/v2ray-rules-dat/releases/tag/202612042204'
+                return '200'
+            with patch.object(install, 'download', side_effect=download), \
+                 patch.object(install, 'run', side_effect=command):
+                self.assertEqual(install.download_geodata(stage), '202612042204')
+            self.assertEqual(calls[0], 'https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest')
+            self.assertFalse(any('api.github.com' in url for url in calls))
+            self.assertEqual(len(calls), 5)
+            self.assertTrue(all('/202612042204/' in url for url in calls[1:]))
+            self.assertTrue((stage / 'geoip.dat').is_file() and (stage / 'geosite.dat').is_file())
 
     def test_failed_or_corrupt_xray_download_cannot_reach_apt(self):
         for downloaded in (False, True):
