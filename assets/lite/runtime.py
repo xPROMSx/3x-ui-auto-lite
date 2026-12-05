@@ -1,6 +1,9 @@
 """Shared service, file and rollback operations for LITE."""
 from contextlib import contextmanager, closing
+import filecmp
+import json
 import os
+import signal
 from pathlib import Path
 import shutil
 import socket
@@ -22,6 +25,10 @@ class CommandError(RuntimeError):
         self.returncode = code
         self.output = output
         super().__init__(f'{component} failed (exit {code})' + (f': {reason}' if reason else ''))
+
+
+class RollbackUnverified(RuntimeError):
+    pass
 
 
 def run(*args, capture=False, capture_error=False, private=False, env=None, label=None):
@@ -84,24 +91,36 @@ def wait_xray(domains):
 
 
 @contextmanager
-def applying(stage, paths, services=('nginx.service', SERVICE, 'certbot.timer')):
+def applying(stage, paths, services=('nginx.service', SERVICE, 'certbot.timer'), verify_rollback=None,
+             reload_rollback=None, changed_services=None):
     before = {name: (active(name), subprocess.run(
         ['systemctl', 'is-enabled', '--quiet', name]).returncode == 0) for name in services}
     backups = stage / 'previous'
     backups.mkdir()
     for i, path in enumerate(paths):
         if path.exists() or path.is_symlink():
-            run('cp', '-a', '--', path, backups / str(i))
+            run('cp', '-a', '--', path, backups / str(i), private=verify_rollback is not None)
+    if verify_rollback is not None:
+        write(backups / 'manifest.json', json.dumps({'paths': [str(path) for path in paths],
+                                                     'services': before}, indent=2) + '\n', 0o600)
     try:
         yield
     except BaseException:
+        failures = []
+        previous_handlers = {}
+        if verify_rollback is not None:
+            for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                previous_handlers[sig] = signal.signal(sig, signal.SIG_IGN)
         def restore(action, operation, *args):
             try:
                 operation(*args)
             except Exception as error:
-                print(f'XRAY AUTO LITE rollback: {action}: {error}', file=sys.stderr)
+                failures.append(action)
+                detail = (str(error) if verify_rollback is not None and action == 'verify restored stack'
+                          else type(error).__name__ if verify_rollback is not None else str(error))
+                print(f'XRAY AUTO LITE rollback: {action}: {detail}', file=sys.stderr)
 
-        installation = 'nginx.service' in services
+        installation = 'nginx.service' in services and verify_rollback is None
         if installation and UNIT.exists():
             restore(f'stop {SERVICE}', systemctl, 'stop', SERVICE)
             if not before[SERVICE][1]:
@@ -109,9 +128,32 @@ def applying(stage, paths, services=('nginx.service', SERVICE, 'certbot.timer'))
             restore(f'remove {SOCKET_DIR}', remove, SOCKET_DIR)
 
         def restore_path(path, backup):
-            remove(path)
             if backup.exists() or backup.is_symlink():
-                run('cp', '-a', '--', backup, path)
+                if backup.is_dir() and path.is_dir() and not path.is_symlink():
+                    saved_files = {item.relative_to(backup) for item in backup.rglob('*') if item.is_file()}
+                    for saved in backup.rglob('*'):
+                        target = path / saved.relative_to(backup)
+                        if saved.is_dir():
+                            target.mkdir(parents=True, exist_ok=True)
+                            if target.stat().st_mode & 0o777 != saved.stat().st_mode & 0o777:
+                                target.chmod(saved.stat().st_mode & 0o777)
+                        elif not target.is_file() or not filecmp.cmp(saved, target, shallow=False):
+                            target.parent.mkdir(parents=True, exist_ok=True)
+                            run('cp', '-a', '--no-preserve=ownership', '--', saved, target,
+                                private=verify_rollback is not None)
+                            if (target.stat().st_uid, target.stat().st_gid) != (saved.stat().st_uid, saved.stat().st_gid):
+                                os.chown(target, saved.stat().st_uid, saved.stat().st_gid)
+                    for current in path.rglob('*'):
+                        if current.is_file() and current.relative_to(path) not in saved_files:
+                            current.unlink()
+                    for current in sorted((item for item in path.rglob('*') if item.is_dir()), reverse=True):
+                        if not any(current.iterdir()):
+                            current.rmdir()
+                else:
+                    remove(path)
+                    run('cp', '-a', '--', backup, path, private=verify_rollback is not None)
+            else:
+                remove(path)
 
         for i, path in enumerate(paths):
             restore(f'restore {path}', restore_path, path, backups / str(i))
@@ -119,18 +161,39 @@ def applying(stage, paths, services=('nginx.service', SERVICE, 'certbot.timer'))
             restore('reload systemd unit definitions', systemctl, 'daemon-reload')
         if installation and TMPFILES.exists():
             restore(f'create runtime directory from {TMPFILES}', run, 'systemd-tmpfiles', '--create', TMPFILES.name)
+        if verify_rollback is not None and reload_rollback is not None and reload_rollback():
+            restore('reload systemd unit definitions', systemctl, 'daemon-reload')
         for name, (running, enabled) in before.items():
             try:
                 present = subprocess.run(['systemctl', 'cat', name], stdout=subprocess.DEVNULL,
                                          stderr=subprocess.DEVNULL).returncode == 0
             except OSError as error:
+                failures.append(f'inspect {name}')
                 print(f'XRAY AUTO LITE rollback: inspect {name}: {error}', file=sys.stderr)
                 continue
             if present:
-                action = 'enable' if enabled else 'disable'
+                if verify_rollback is None:
+                    action = 'enable' if enabled else 'disable'
+                    restore(f'{action} {name}', systemctl, action, name)
+                else:
+                    try:
+                        current = active(name)
+                    except OSError as error:
+                        failures.append(f'inspect {name}')
+                        print(f'XRAY AUTO LITE rollback: inspect {name}: {type(error).__name__}', file=sys.stderr)
+                        continue
+                    if changed_services is not None and name not in changed_services and current == running:
+                        continue
+                action = ('reload' if running and name == 'nginx.service' and verify_rollback is not None
+                          and current
+                          else 'restart' if running else 'stop')
                 restore(f'{action} {name}', systemctl, action, name)
-                action = 'restart' if running else 'stop'
-                restore(f'{action} {name}', systemctl, action, name)
+        if verify_rollback is not None:
+            restore('verify restored stack', verify_rollback, before)
+            for sig, handler in previous_handlers.items():
+                signal.signal(sig, handler)
+            if failures:
+                raise RollbackUnverified(f"Rollback unverified ({', '.join(failures)}); recovery files: {backups}") from None
         raise
 
 

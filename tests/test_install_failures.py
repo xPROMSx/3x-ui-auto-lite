@@ -17,6 +17,30 @@ import runtime as lite_runtime
 
 
 class InstallFailures(unittest.TestCase):
+    def test_prepare_nginx_validates_without_publishing(self):
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp)
+            main = stage / 'nginx.conf'
+            main.write_text('events {}\nhttp {}\nstream {}\n')
+            http, stream = stage / 'live-http', stage / 'live-stream'
+            http.write_text('old http')
+            stream.write_text('old stream')
+            with patch.object(install, 'NGINX_MAIN', main), \
+                 patch.object(install, 'NGINX_HTTP', http), \
+                 patch.object(install, 'NGINX_STREAM', stream), \
+                 patch.object(install, 'ipv6_available', return_value=False), \
+                 patch.object(install.subprocess, 'run', return_value=SimpleNamespace(returncode=0)) as command, \
+                 patch.object(install, 'systemctl') as systemctl:
+                candidate_http, candidate_stream = install.prepare_nginx(stage, {}, True, set())
+            self.assertTrue(candidate_http.is_file() and candidate_stream.is_file())
+            self.assertEqual(http.read_text(), 'old http')
+            self.assertEqual(stream.read_text(), 'old stream')
+            self.assertEqual(main.read_text(), 'events {}\nhttp {}\nstream {}\n')
+            self.assertEqual(command.call_args.args[0][:2], ['nginx', '-t'])
+            systemctl.assert_not_called()
+
     def http_fixture(self, statuses):
         attempts = []
 

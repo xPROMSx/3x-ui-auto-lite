@@ -40,6 +40,15 @@ WEB = Path('/var/www/xray-auto-lite')
 ACME = Path('/var/www/xray-auto-lite-acme')
 INSTALL_PACKAGES = ['ca-certificates', 'curl', 'gpg', 'certbot', 'ufw', 'qrencode']
 WORKER = 'xray-auto-lite'
+DEPLOY_HOOK = """#!/bin/sh
+set -eu
+case ${RENEWED_LINEAGE:-} in
+    /etc/letsencrypt/live/xray-auto-lite-*)
+        /usr/sbin/nginx -t
+        systemctl reload nginx.service
+        ;;
+esac
+"""
 
 
 class DownloadError(RuntimeError):
@@ -300,7 +309,7 @@ def nginx_main(http, stream, ignored, source=None):
     return config
 
 
-def apply_nginx(stage, state, tls, ignored, source=None):
+def prepare_nginx(stage, state, tls, ignored, source=None):
     print(f'LITE phase: Nginx {"TLS" if tls else "HTTP-01"}', flush=True)
     http = stage / 'nginx-http.inc'
     stream = stage / 'nginx-stream.inc'
@@ -317,6 +326,11 @@ def apply_nginx(stage, state, tls, ignored, source=None):
         if 'xhttp' in state:
             reason = reason.replace(state['xhttp']['path'], '[XHTTP path]')
         raise CommandError(f'Nginx staged {"TLS" if tls else "HTTP-01"} configuration', result.returncode, reason)
+    return http, stream
+
+
+def apply_nginx(stage, state, tls, ignored, source=None):
+    http, stream = prepare_nginx(stage, state, tls, ignored, source)
     write(NGINX_HTTP, http.read_text(), 0o600)
     write(NGINX_STREAM, stream.read_text())
     write(NGINX_MAIN, nginx_main(NGINX_HTTP, NGINX_STREAM, ignored, source))
@@ -331,10 +345,10 @@ def certificate(domain):
         private=True, label=f'ACME HTTP-01 for {domain} (see /var/log/letsencrypt/letsencrypt.log)')
 
 
-def service_files(xhttp, nginx_group='nginx'):
+def service_unit(xhttp):
     # SIGKILL leaves the dedicated UNIX socket behind. Xray cannot bind it again.
     cleanup = f'ExecStartPre=/usr/bin/rm -f -- {SOCKET_DIR}/xhttp.sock\n' if xhttp else ''
-    write(UNIT, f"""[Unit]
+    return f"""[Unit]
 Description=XRAY AUTO LITE
 After=network.target systemd-tmpfiles-setup.service
 
@@ -350,14 +364,22 @@ RestartSec=1s
 
 [Install]
 WantedBy=multi-user.target
-""")
+"""
+
+
+def service_files(xhttp, nginx_group='nginx'):
+    write(UNIT, service_unit(xhttp))
     if xhttp:
-        write(TMPFILES, f'd /run/xray-auto-lite-socket 2750 {WORKER} {nginx_group} -\n')
+        write(TMPFILES, tmpfiles_content(nginx_group))
         run('systemd-tmpfiles', '--create', TMPFILES.name)
     else:
         TMPFILES.unlink(missing_ok=True)
         remove(SOCKET_DIR)
     systemctl('daemon-reload')
+
+
+def tmpfiles_content(nginx_group):
+    return f'd /run/xray-auto-lite-socket 2750 {WORKER} {nginx_group} -\n'
 
 
 def install(source, sha, domains, language, stage, security=False):
@@ -457,15 +479,7 @@ def install(source, sha, domains, language, stage, security=False):
             write(LIB / module, (source / 'assets/lite' / module).read_text())
         initialize_subscriptions(state, grp.getgrnam(nginx_group).gr_gid)
         write(MANAGER, (source / 'xray-latest.sh').read_text(), 0o755)
-        write(HOOK, """#!/bin/sh
-set -eu
-case ${RENEWED_LINEAGE:-} in
-    /etc/letsencrypt/live/xray-auto-lite-*)
-        /usr/sbin/nginx -t
-        systemctl reload nginx.service
-        ;;
-esac
-""", 0o755)
+        write(HOOK, DEPLOY_HOOK, 0o755)
         systemctl('enable', 'nginx.service')
         systemctl('enable', '--now', 'certbot.timer')
     security_ok = True
