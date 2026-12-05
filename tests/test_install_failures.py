@@ -1,5 +1,11 @@
 """LITE failure paths adapted from the AUTO NGINX installer test fixtures."""
 from pathlib import Path
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from contextlib import redirect_stderr
+import io
+import json
+import sys
+import threading
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -11,6 +17,94 @@ import runtime as lite_runtime
 
 
 class InstallFailures(unittest.TestCase):
+    def http_fixture(self, statuses):
+        attempts = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                attempts.append(self.path)
+                status = statuses[min(len(attempts) - 1, len(statuses) - 1)]
+                body = b'fixture archive' if status == 200 else b'private response body'
+                self.send_response(status)
+                self.send_header('Content-Length', str(len(body)))
+                self.send_header('Connection', 'close')
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args):
+                pass
+
+        server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        return f'http://127.0.0.1:{server.server_port}/asset', attempts
+
+    def test_download_retries_temporary_http_then_succeeds(self):
+        url, attempts = self.http_fixture([503, 200])
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / 'asset'
+            install.download(url, target, component='Xray archive')
+            self.assertEqual(len(attempts), 2)
+            self.assertEqual(target.read_bytes(), b'fixture archive')
+
+    def test_download_uses_two_retries_with_a_bounded_time_budget(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(install, 'run', return_value='200') as command:
+            install.download('https://example.test/asset', Path(tmp) / 'asset', component='Xray archive')
+        args, kwargs = command.call_args
+        self.assertEqual(args[args.index('--retry') + 1], '2')
+        self.assertEqual(args[args.index('--retry-max-time') + 1], '60')
+        self.assertEqual(args[args.index('--max-time') + 1], '180')
+        self.assertNotIn('--retry-all-errors', args)
+        self.assertEqual(kwargs['label'], 'Download Xray archive')
+        self.assertTrue(kwargs['capture_error'])
+
+    def test_installer_emits_safe_download_failure_fields(self):
+        error = install.DownloadError('Xray archive', 22, 503)
+        stderr = io.StringIO()
+        argv = ['install.py', 'a' * 40, 'en', '--security', 'no', '--xhttp', 'x.example.test']
+        with patch.object(sys, 'argv', argv), patch.object(install, 'install', side_effect=error), \
+             redirect_stderr(stderr):
+            self.assertEqual(install.main(), 1)
+        line = next(line for line in stderr.getvalue().splitlines() if line.startswith('LITE failure: '))
+        failure = json.loads(line.removeprefix('LITE failure: '))
+        self.assertEqual(failure['download'], {
+            'component': 'Xray archive', 'curl_exit': 22, 'http_status': 503,
+            'category': 'http_transient'})
+        self.assertNotIn('https://', line)
+
+    def test_download_does_not_retry_permanent_http_404(self):
+        url, attempts = self.http_fixture([404])
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(install.DownloadError) as caught:
+                install.download(url, Path(tmp) / 'asset', component='Xray archive')
+            self.assertEqual(len(attempts), 1)
+            self.assertEqual(caught.exception.curl_exit, 22)
+            self.assertEqual(caught.exception.http_status, 404)
+            self.assertEqual(caught.exception.category, 'http_error')
+            self.assertNotIn('private response body', str(caught.exception))
+
+    def test_download_reports_exhausted_temporary_http_retries(self):
+        url, attempts = self.http_fixture([503])
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(install.DownloadError) as caught:
+                install.download(url, Path(tmp) / 'asset', component='Xray archive')
+            self.assertEqual(len(attempts), 3)
+            self.assertEqual(caught.exception.http_status, 503)
+            self.assertEqual(caught.exception.category, 'http_transient')
+
+    def test_download_reports_network_failure_without_http_response(self):
+        server = ThreadingHTTPServer(('127.0.0.1', 0), None)
+        url = f'http://127.0.0.1:{server.server_port}/asset'
+        server.server_close()
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(install.DownloadError) as caught:
+                install.download(url, Path(tmp) / 'asset', component='Xray archive')
+            self.assertIsNone(caught.exception.http_status)
+            self.assertEqual(caught.exception.category, 'network')
+
     def test_security_choice_keeps_base_firewall_and_only_runs_security_when_selected(self):
         from contextlib import ExitStack, nullcontext
         from types import ModuleType, SimpleNamespace
@@ -116,15 +210,18 @@ class InstallFailures(unittest.TestCase):
             with self.subTest(downloaded=downloaded), tempfile.TemporaryDirectory() as tmp:
                 stage = Path(tmp)
 
-                def download(url, target):
+                def download(url, target, component=None):
                     if not downloaded:
                         raise RuntimeError('Download failed')
                     target.write_bytes(b'wrong archive')
 
-                with patch.object(install, 'download', side_effect=download), patch.object(install, 'apt') as apt:
+                with patch.object(install, 'download', side_effect=download) as fetched, \
+                     patch.object(install, 'apt') as apt, patch.object(install, 'remove_legacy') as remove:
                     with self.assertRaisesRegex(RuntimeError, 'SHA256 mismatch' if downloaded else 'Download'):
                         install.install(stage, 'a' * 40, {'xhttp': 'x.example.test'}, 'en', stage)
                     apt.assert_not_called()
+                    remove.assert_not_called()
+                    fetched.assert_called_once()
                     if downloaded:
                         self.assertEqual(list((stage / 'xray-payload').iterdir()), [])
 

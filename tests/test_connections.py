@@ -95,6 +95,31 @@ class Connections(unittest.TestCase):
                    b'XRAY AUTO LITE: secret content\n')
         self.assertEqual(failure(payload), 'ACME webroot: FileNotFoundError at install.py:478, errno=2')
 
+    def test_fresh_failure_output_reports_safe_download_diagnostics(self):
+        failure = fixture('acceptance').installer_failure
+        payload = (b'LITE phase: Xray archive\n'
+                   b'LITE failure: {"type":"DownloadError","file":"install.py","line":49,'
+                   b'"errno":null,"exit":22,"download":{"component":"Xray archive",'
+                   b'"curl_exit":22,"http_status":503,"category":"http_transient",'
+                   b'"url":"https://invalid/?token=secret","body":"private"}}\n')
+        summary = failure(payload)
+        self.assertIn('Xray archive', summary)
+        self.assertIn('curl_exit=22', summary)
+        self.assertIn('http_status=503', summary)
+        self.assertIn('category=http_transient', summary)
+        self.assertNotIn('secret', summary)
+        self.assertNotIn('private', summary)
+
+    def test_fresh_failure_output_marks_missing_http_response(self):
+        failure = fixture('acceptance').installer_failure
+        payload = (b'LITE phase: APT install\n'
+                   b'LITE failure: {"type":"DownloadError","file":"install.py","line":49,'
+                   b'"errno":null,"exit":7,"download":{"component":"Geodata",'
+                   b'"curl_exit":7,"http_status":null,"category":"network"}}\n')
+        summary = failure(payload)
+        self.assertIn('http_status=none (no HTTP response)', summary)
+        self.assertIn('category=network', summary)
+
 
     def test_fresh_manager_waits_for_menu_before_sending_next_action(self):
         session = fixture('acceptance')
