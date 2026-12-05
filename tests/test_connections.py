@@ -263,6 +263,54 @@ print('followup received')
         self.assertTrue(kwargs['input'].startswith(b'vless://'))
         self.assertTrue(kwargs['check'])
 
+    def test_client_ui_separates_transports_subscriptions_and_exact_qr_links(self):
+        import builtins
+        from contextlib import redirect_stdout
+        from io import StringIO
+        import json
+        import tempfile
+        from unittest.mock import patch
+        sys.path.insert(0, str(MODULE.parent))
+        import clients
+        client = {'name': 'Fixture', 'uuid': 'a' * 36, 'enabled': True, 'subscription_token': 'b' * 48}
+        state = {'clients': [client],
+                 'reality': {'domain': 'r.example.test', 'public_key': 'public', 'short_id': 'abcd'},
+                 'xhttp': {'domain': 'x.example.test', 'path': '/endpoint/'}}
+        expected = connections.links(state, client)
+        urls = list(connections.subscription_urls(state, client).values())
+        output = StringIO()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            (path / 'state.json').write_text(json.dumps(state))
+            with patch.object(clients, 'STATE', path), patch.object(builtins, 'input', side_effect=['3', '1', '1', '5', '0', '0']), \
+                 patch.object(clients.subprocess, 'run') as qr, redirect_stdout(output):
+                clients.menu('en')
+        rendered = output.getvalue()
+        self.assertIn('VLESS REALITY Vision', rendered)
+        self.assertIn('VLESS XHTTP + TLS', rendered)
+        self.assertIn('SUBSCRIPTIONS', rendered)
+        for uri in expected + urls:
+            self.assertIn(uri, rendered)
+            self.assertNotIn('\x1b', uri)
+        self.assertEqual([call.kwargs['input'].decode() for call in qr.call_args_list], [expected[0], urls[-1]])
+
+    def test_ui_color_requires_tty_and_respects_no_color(self):
+        import os
+        import sys
+        from io import StringIO
+        from unittest.mock import patch
+        sys.path.insert(0, str(MODULE.parent))
+        import ui
+        class Terminal:
+            def isatty(self):
+                return True
+        with patch.dict(os.environ, {'TERM': 'xterm-256color'}, clear=False):
+            os.environ.pop('NO_COLOR', None)
+            self.assertEqual(ui.paint('title', '38;5;166', Terminal()), '\033[38;5;166mtitle\033[0m')
+            self.assertEqual(ui.paint('uri', '38;5;166', StringIO()), 'uri')
+            os.environ['NO_COLOR'] = ''
+            self.assertEqual(ui.paint('title', '38;5;166', Terminal()), 'title')
+
     def test_subscription_files_revoke_and_restore_without_touching_other_client(self):
         import tempfile
         from unittest.mock import patch

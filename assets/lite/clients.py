@@ -11,6 +11,7 @@ import uuid
 from config import save_state, xray_config
 from connections import SUBSCRIPTION_ROOT, links, subscription_payloads, subscription_urls
 from runtime import LIB, STATE, RUNTIME, SERVICE, applying, check_xray, remove, systemctl, wait_xray, write
+from ui import error as msg_error, muted, ok, paint, rule, title
 
 
 def new_client(name, clients):
@@ -71,8 +72,9 @@ def menu(language):
     def prompt(en, russian):
         return input(say(en, russian))
     def listing(state):
+        title(say('CLIENTS', 'КЛИЕНТЫ'))
         for i, client in enumerate(state['clients'], 1):
-            status = say('enabled', 'включён') if client['enabled'] else say('disabled', 'отключён')
+            status = paint(say('enabled', 'включён'), '32;1') if client['enabled'] else paint(say('disabled', 'отключён'), '33;1')
             print(f"  {i}. {client['name']} — {status}")
     def choose(state):
         listing(state)
@@ -81,13 +83,32 @@ def menu(language):
             return None
         return state['clients'][int(number) - 1]
     def show(state, client):
+        title(say(f"CLIENT: {client['name']}", f"КЛИЕНТ: {client['name']}"))
         if not client['enabled']:
-            print(say('Client is disabled.', 'Клиент отключён.'))
+            print(paint(say('Client is disabled.', 'Клиент отключён.'), '33;1'))
             return
-        values = [(say('Connection', 'Подключение'), value) for value in links(state, client)]
-        values += [(name, value) for name, value in subscription_urls(state, client).items()]
-        for i, (name, value) in enumerate(values, 1):
-            print(f'{i}. {name}: {value}')
+        connections = []
+        for role, value in zip((role for role in ('reality', 'xhttp') if role in state), links(state, client)):
+            name = say('VLESS REALITY Vision', 'VLESS REALITY Vision') if role == 'reality' else say('VLESS XHTTP + TLS', 'VLESS XHTTP + TLS')
+            connections.append((name, value))
+        rule()
+        print(paint(say('CONNECTIONS', 'ПОДКЛЮЧЕНИЯ'), '38;5;166;1'))
+        for i, (name, value) in enumerate(connections, 1):
+            print(f'  {paint(str(i), "38;5;166;1")} {paint(name, "38;5;166;1")}')
+            print(f'  {value}')
+        subscriptions = list(subscription_urls(state, client).items())
+        values = connections[:]
+        if subscriptions:
+            rule()
+            print(paint(say('SUBSCRIPTIONS', 'ПОДПИСКИ'), '38;5;166;1'))
+            labels = {'raw.txt': 'RAW', 'xray.json': 'Xray JSON', 'clash.yaml': 'Clash'}
+            subscription_values = [(f"{labels.get(name, name)} {say('subscription', 'подписка')}", value)
+                                   for name, value in subscriptions]
+            values.extend(subscription_values)
+            for i, (name, value) in enumerate(subscription_values, len(connections) + 1):
+                print(f'  {paint(str(i), "38;5;166;1")} {paint(name, "38;5;166;1")}')
+                print(f'  {value}')
+        rule()
         while True:
             selection = prompt('QR number (0: back): ', 'Номер QR (0: назад): ')
             if not selection.isdecimal() or selection == '0':
@@ -96,8 +117,11 @@ def menu(language):
                 subprocess.run(['qrencode', '-t', 'ANSIUTF8', '-o', '-'],
                                input=values[int(selection)-1][1].encode(), check=True)
     while True:
-        print(say('\nCLIENT MANAGEMENT\n  1. List clients\n  2. Add client\n  3. Show connections and subscriptions\n  4. Enable client\n  5. Disable client\n  6. Delete client\n  0. Back',
-                  '\nУПРАВЛЕНИЕ КЛИЕНТАМИ\n  1. Список клиентов\n  2. Добавить клиента\n  3. Показать подключения и подписки\n  4. Включить клиента\n  5. Отключить клиента\n  6. Удалить клиента\n  0. Назад'))
+        title(say('CLIENT MANAGEMENT', 'УПРАВЛЕНИЕ КЛИЕНТАМИ'))
+        print(say('  1. List clients\n  2. Add client\n  3. Show connections and subscriptions\n  4. Enable client\n  5. Disable client\n  6. Delete client',
+                  '  1. Список клиентов\n  2. Добавить клиента\n  3. Показать подключения и подписки\n  4. Включить клиента\n  5. Отключить клиента\n  6. Удалить клиента'))
+        print(muted(say('  0. Back', '  0. Назад')))
+        rule()
         action = prompt('Select an option: ', 'Выберите пункт: ')
         if action == '0':
             return
@@ -109,6 +133,7 @@ def menu(language):
                 client = new_client(prompt('Client name: ', 'Имя клиента: '), state['clients'])
                 state['clients'].append(client)
                 apply_client(state, client)
+                ok(say(f"Client {client['name']} added and enabled.", f"Клиент {client['name']} добавлен и включён."))
                 show(state, client)
             elif action in ('3', '4', '5', '6'):
                 client = choose(state)
@@ -121,15 +146,19 @@ def menu(language):
                     if answer.lower() == 'y':
                         state['clients'].remove(client)
                         apply_client(state, client, deleting=True)
+                        ok(say(f"Client {client['name']} deleted.", f"Клиент {client['name']} удалён."))
                 else:
                     enabled = action == '4'
                     if client['enabled'] != enabled:
                         client['enabled'] = enabled
                         apply_client(state, client)
+                    ok(say(f"Client {client['name']} {'enabled' if enabled else 'disabled'}.",
+                           f"Клиент {client['name']} {'включён' if enabled else 'отключён'}."))
         except OSError as error:
-            print(say('Client operation failed', 'Ошибка операции с клиентом') + f': {type(error).__name__} errno={error.errno}', file=sys.stderr)
+            error_message = say('Client operation failed', 'Ошибка операции с клиентом') + f': {type(error).__name__} errno={error.errno}'
+            msg_error(error_message)
         except (ValueError, RuntimeError, subprocess.SubprocessError) as error:
-            print(say('Client operation failed', 'Ошибка операции с клиентом') + f': {error}', file=sys.stderr)
+            msg_error(say('Client operation failed', 'Ошибка операции с клиентом') + f': {error}')
 
 
 if __name__ == '__main__':

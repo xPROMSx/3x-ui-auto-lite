@@ -22,6 +22,7 @@ from install import (ARCHIVE, DEPLOY_HOOK, DownloadError, HOOK, LIB, MANAGER, NG
                      download, download_geodata, extract_xray, prepare_nginx, service_unit,
                      tmpfiles_content)
 from runtime import CommandError, RollbackUnverified, active, applying, check_xray, remove, run, systemctl, wait_xray
+from ui import error as ui_error, ok, step, title
 
 
 class UpdateError(RuntimeError):
@@ -134,7 +135,8 @@ def verify_stack(state, before=None):
 def update(source, sha, language, stage, manager_version='(dev)'):
     ru = language == 'ru'
     def phase(en, russian):
-        print(russian if ru else en, flush=True)
+        label = russian if ru else en
+        title(label.upper())
     phase('Preparation', 'Подготовка')
     state_file = STATE / 'state.json'
     if not state_file.is_file():
@@ -237,7 +239,7 @@ def update(source, sha, language, stage, manager_version='(dev)'):
         state['source_sha'] = sha
         state['geodata_release'] = release
         save_state(state_file, state)
-    phase('SUCCESS', 'SUCCESS')
+    ok('SUCCESS: обновление завершено; стек проверен.' if ru else 'SUCCESS: update completed; the stack is healthy.')
 
 
 def main():
@@ -254,7 +256,7 @@ def main():
     except RollbackUnverified as error:
         preserve = True
         explanation = 'ОШИБКА, ОТКАТ НЕ ПОДТВЕРЖДЁН' if language == 'ru' else 'FAILED, ROLLBACK UNVERIFIED'
-        print(f'{explanation}: {error}', file=sys.stderr)
+        ui_error(f'{explanation}: {error}')
         return 1
     except Exception as error:
         if (stage / 'applying').exists():
@@ -262,7 +264,7 @@ def main():
         else:
             result = 'ОШИБКА до применения' if language == 'ru' else 'FAILED before application'
         detail = f': {error}' if isinstance(error, (CommandError, DownloadError, UpdateError)) else ''
-        print(f'{result}: {type(error).__name__}{detail}', file=sys.stderr)
+        ui_error(f'{result}: {type(error).__name__}{detail}')
         return 1
     finally:
         if not preserve:

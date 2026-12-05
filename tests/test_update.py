@@ -16,11 +16,16 @@ import update
 
 class Update(unittest.TestCase):
     def test_missing_installation_does_not_download(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        output = StringIO()
         with tempfile.TemporaryDirectory() as tmp, patch.object(update, 'STATE', Path(tmp) / 'missing'), \
-             patch.object(update, 'download_geodata') as download:
+             patch.object(update, 'download_geodata') as download, redirect_stdout(output):
             with self.assertRaisesRegex(RuntimeError, 'Installation'):
                 update.update(Path(tmp), 'a' * 40, 'en', Path(tmp))
             download.assert_not_called()
+        self.assertEqual(output.getvalue().count('PREPARATION'), 1)
+        self.assertNotIn('▸ Preparation', output.getvalue())
 
     def test_wrong_identity_does_not_download(self):
         with tempfile.TemporaryDirectory() as tmp:
