@@ -82,11 +82,16 @@ def tls(domain, *, h2=False):
     context = ssl.create_default_context(cafile=ISSUER)
     if h2:
         context.set_alpn_protocols(['h2'])
-    with socket.create_connection(('127.0.0.1', 443), timeout=10) as conn:
-        with context.wrap_socket(conn, server_hostname=domain) as conn:
-            if h2:
-                assert conn.selected_alpn_protocol() == 'h2'
-            return conn.getpeercert()['serialNumber']
+    try:
+        with socket.create_connection(('127.0.0.1', 443), timeout=10) as conn:
+            with context.wrap_socket(conn, server_hostname=domain) as conn:
+                if h2:
+                    assert conn.selected_alpn_protocol() == 'h2'
+                return conn.getpeercert()['serialNumber']
+    except ssl.SSLError as error:
+        reason = error.reason if error.reason and re.fullmatch(r'[A-Z0-9_]+', error.reason) else 'unknown'
+        code = getattr(error, 'verify_code', 1)
+        raise ProbeFailure(f'TLS handshake {reason}', inspect.currentframe().f_back.f_lineno, code) from None
 
 
 def verify_twpm_sni_route():
