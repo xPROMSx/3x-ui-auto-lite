@@ -240,7 +240,7 @@ def update(source, sha, language, stage, manager_version='(dev)'):
         state['source_sha'] = sha
         state['geodata_release'] = release
         save_state(state_file, state)
-    ok('Обновление завершено; стек проверен.' if ru else 'Update completed; the stack is healthy.')
+    ok('SUCCESS: обновление завершено; стек проверен.' if ru else 'SUCCESS: update completed; the stack is healthy.')
 
 
 def main():
