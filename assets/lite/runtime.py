@@ -91,7 +91,7 @@ def wait_xray(domains):
 
 @contextmanager
 def applying(stage, paths, services=('nginx.service', SERVICE, 'certbot.timer'), verify_rollback=None,
-             reload_rollback=None):
+             reload_rollback=None, changed_services=None):
     before = {name: (active(name), subprocess.run(
         ['systemctl', 'is-enabled', '--quiet', name]).returncode == 0) for name in services}
     backups = stage / 'previous'
@@ -150,7 +150,10 @@ def applying(stage, paths, services=('nginx.service', SERVICE, 'certbot.timer'),
                 if verify_rollback is None:
                     action = 'enable' if enabled else 'disable'
                     restore(f'{action} {name}', systemctl, action, name)
-                action = 'restart' if running else 'stop'
+                elif changed_services is not None and name not in changed_services:
+                    continue
+                action = ('reload' if running and name == 'nginx.service' and verify_rollback is not None
+                          else 'restart' if running else 'stop')
                 restore(f'{action} {name}', systemctl, action, name)
         if verify_rollback is not None:
             restore('verify restored stack', verify_rollback, before)

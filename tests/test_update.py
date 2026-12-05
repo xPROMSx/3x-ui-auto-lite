@@ -116,6 +116,27 @@ class Update(unittest.TestCase):
                         raise RuntimeError('application failed')
             self.assertEqual((root / 'previous' / '0').read_text(), 'before')
 
+    def test_rollback_does_not_restart_untouched_nginx(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            live = root / 'config'
+            live.write_text('before')
+            real = subprocess.run
+            def command(args, **kwargs):
+                if args[0] == 'systemctl':
+                    return subprocess.CompletedProcess(args, 0)
+                return real(args, **kwargs)
+            with patch.object(runtime, 'active', return_value=True), \
+                 patch.object(runtime, 'systemctl') as systemctl, \
+                 patch.object(runtime.subprocess, 'run', side_effect=command):
+                with self.assertRaises(RuntimeError):
+                    with runtime.applying(root, [live], ('nginx.service', runtime.SERVICE),
+                                          verify_rollback=lambda _before: None,
+                                          changed_services={runtime.SERVICE}):
+                        live.write_text('after')
+                        raise RuntimeError('failure')
+            systemctl.assert_called_once_with('restart', runtime.SERVICE)
+
     def test_unverified_rollback_keeps_private_recovery_directory(self):
         from contextlib import redirect_stderr
         import io

@@ -156,15 +156,17 @@ def update(source, sha, language, stage):
     phase('Update', 'Обновление')
     unit_changed = not same(UNIT, unit)
     unit_published = False
+    changed_services = set()
     with applying(stage, paths, ('nginx.service', SERVICE),
                   verify_rollback=lambda before: verify_stack(state, before),
-                  reload_rollback=lambda: unit_published):
+                  reload_rollback=lambda: unit_published, changed_services=changed_services):
         (stage / 'applying').touch()
         xray_changed = (binary != LIB / 'xray' or not same(LIB / 'geoip.dat', payload / 'geoip.dat')
                         or not same(LIB / 'geosite.dat', payload / 'geosite.dat')
                         or not same(RUNTIME / 'config.json', runtime) or unit_changed)
         nginx_changed = not same(NGINX_HTTP, http) or not same(NGINX_STREAM, stream)
         if xray_changed:
+            changed_services.add(SERVICE)
             systemctl('stop', SERVICE)
         if binary != LIB / 'xray':
             publish_file(binary, LIB / 'xray', 0o755)
@@ -196,6 +198,7 @@ def update(source, sha, language, stage):
             systemctl('start', SERVICE)
         if nginx_changed:
             run('nginx', '-t', '-q', private=True, label='nginx -t')
+            changed_services.add('nginx.service')
             systemctl('reload', 'nginx.service')
         phase('Verification', 'Проверка работоспособности')
         verify_stack(state)
