@@ -620,9 +620,12 @@ def verify_update(profile, sha, mode):
             output = until(b'Select an option: ')
             if fail_start:
                 if b'FAILED, ROLLBACK SUCCESS' not in output or marker.exists():
-                    raise AssertionError('Update rollback check failed '
-                        f'(reported_unverified={b"FAILED, ROLLBACK UNVERIFIED" in output}, '
-                        f'injection_consumed={not marker.exists()})')
+                    reported_unverified = b'FAILED, ROLLBACK UNVERIFIED' in output
+                    injection_consumed = not marker.exists()
+                    print('LITE probe failure: scenario=Update rollback '
+                        f'reported_unverified={reported_unverified} '
+                        f'injection_consumed={injection_consumed} line=623 exit=1', file=sys.stderr)
+                    raise AssertionError('Update rollback check failed')
             else:
                 assert b'SUCCESS' in output and b'FAILED' not in output
             os.write(master, b'0\n')
