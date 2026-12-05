@@ -619,7 +619,10 @@ def verify_update(profile, sha, mode):
             os.write(master, b'4\n')
             output = until(b'Select an option: ')
             if fail_start:
-                assert b'FAILED, ROLLBACK SUCCESS' in output and not marker.exists()
+                if b'FAILED, ROLLBACK SUCCESS' not in output or marker.exists():
+                    raise AssertionError('Update rollback check failed '
+                        f'(reported_unverified={b"FAILED, ROLLBACK UNVERIFIED" in output}, '
+                        f'injection_consumed={not marker.exists()})')
             else:
                 assert b'SUCCESS' in output and b'FAILED' not in output
             os.write(master, b'0\n')
