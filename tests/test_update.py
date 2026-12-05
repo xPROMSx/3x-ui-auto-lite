@@ -115,6 +115,27 @@ class Update(unittest.TestCase):
                         raise RuntimeError('application failed')
             self.assertEqual((root / 'previous' / '0').read_text(), 'before')
 
+    def test_unverified_rollback_keeps_private_recovery_directory(self):
+        from contextlib import redirect_stderr
+        import io
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp) / 'recovery'
+            stage.mkdir(mode=0o700)
+            (stage / 'previous').mkdir()
+            (stage / 'previous' / '0').write_text('previous state')
+            handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+            try:
+                with patch.object(update.tempfile, 'mkdtemp', return_value=str(stage)), \
+                     patch.object(update, 'update', side_effect=runtime.RollbackUnverified('fixture')), \
+                     patch.object(sys, 'argv', ['update.py', 'a' * 40, 'en']), redirect_stderr(io.StringIO()) as output:
+                    self.assertEqual(update.main(), 1)
+                self.assertIn('ROLLBACK UNVERIFIED', output.getvalue())
+                self.assertEqual((stage / 'previous' / '0').read_text(), 'previous state')
+                self.assertEqual(stage.stat().st_mode & 0o777, 0o700)
+            finally:
+                for sig, handler in handlers.items():
+                    signal.signal(sig, handler)
+
     def test_signals_during_application_run_verified_rollback(self):
         for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             with self.subTest(signal=sig):
@@ -152,7 +173,13 @@ class Update(unittest.TestCase):
     def test_apply_replaces_binary_only_after_archive_checksum_verification(self):
         self.apply_fixture(replace_binary=True)
 
-    def apply_fixture(self, replace_binary):
+    def test_invalid_xray_candidate_does_not_mutate_installed_stack(self):
+        self.apply_fixture(replace_binary=False, failure='xray')
+
+    def test_invalid_nginx_candidate_does_not_mutate_installed_stack(self):
+        self.apply_fixture(replace_binary=False, failure='nginx')
+
+    def apply_fixture(self, replace_binary, failure=None):
         from contextlib import ExitStack
         import hashlib
         from types import ModuleType, SimpleNamespace
@@ -215,8 +242,11 @@ class Update(unittest.TestCase):
                     (payload / name).write_text('new ' + name)
                 return 'new-release'
             stack.enter_context(patch.object(update, 'download_geodata', side_effect=geodata))
-            stack.enter_context(patch.object(update, 'check_xray'))
+            stack.enter_context(patch.object(update, 'check_xray',
+                                side_effect=RuntimeError('invalid Xray candidate') if failure == 'xray' else None))
             def nginx_candidate(folder, *_args):
+                if failure == 'nginx':
+                    raise RuntimeError('invalid Nginx candidate')
                 paths = folder / 'http', folder / 'stream'
                 for path in paths:
                     path.write_text('candidate')
@@ -238,6 +268,14 @@ class Update(unittest.TestCase):
                     return subprocess.CompletedProcess(args, 0)
                 return real_subprocess(args, **kwargs)
             stack.enter_context(patch.object(runtime.subprocess, 'run', side_effect=process))
+            if failure:
+                with self.assertRaisesRegex(RuntimeError, 'invalid .* candidate'):
+                    update.update(source, 'f' * 40, 'en', stage)
+                self.assertEqual(json.loads((locations['STATE'] / 'state.json').read_text()), state)
+                for name in ('xray', 'geoip.dat', 'geosite.dat'):
+                    self.assertEqual((locations['LIB'] / name).read_text(), 'old')
+                self.assertFalse((stage / 'previous').exists())
+                return
             update.update(source, 'f' * 40, 'en', stage)
             new_state = json.loads((locations['STATE'] / 'state.json').read_text())
             expected = dict(state, source_sha='f' * 40, geodata_release='new-release')
