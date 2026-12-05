@@ -2,13 +2,20 @@
 
 🇷🇺 **Русский** · [🇬🇧 English](README_EN.md)
 
-<h1><img src="docs-site/assets/readme/architecture-ru.png" alt="XRAY AUTO LITE. Личный прокси-сервер на вашем VPS. Один или два домена, лёгкий стек, обновления и защита VPS." width="900"></h1>
+<img src="docs-site/assets/readme/architecture-ru.png" alt="XRAY AUTO LITE. Личный прокси-сервер на вашем VPS. Один или два домена, лёгкий стек, обновления и защита VPS." width="900">
 
-**REALITY · XHTTP · SECURITY · UPDATE · TWPM**
+<h1 align="center">XRAY AUTO LITE</h1>
+
+<h2>Автоматическая установка Xray-core и Nginx на VPS</h2>
+
+<p>VLESS REALITY Vision · VLESS XHTTP TLS · Nginx</p>
 
 [![Установить](https://img.shields.io/badge/%D0%A3%D1%81%D1%82%D0%B0%D0%BD%D0%BE%D0%B2%D0%B8%D1%82%D1%8C-E28A23?style=for-the-badge)](#installation)
 [![Обновить](https://img.shields.io/badge/%D0%9E%D0%B1%D0%BD%D0%BE%D0%B2%D0%B8%D1%82%D1%8C-287F78?style=for-the-badge)](#installation-vs-update)
 [![Поддержать проект](https://img.shields.io/badge/%D0%9F%D0%BE%D0%B4%D0%B4%D0%B5%D1%80%D0%B6%D0%B0%D1%82%D1%8C_%D0%BF%D1%80%D0%BE%D0%B5%D0%BA%D1%82-EA4AAA?style=for-the-badge)](#support-development)
+
+[![Ubuntu](https://img.shields.io/badge/Ubuntu-24.04%20%7C%2026.04-E95420?logo=ubuntu&logoColor=white)](#installation)
+[![Debian](https://img.shields.io/badge/Debian-13-A81D33?logo=debian&logoColor=white)](#installation)
 
 [📣 Telegram-канал](https://t.me/promsdev) · [📦 Релизы](https://github.com/xPROMSx/Xray-Auto-Lite/releases) · [🐛 Обратная связь](https://github.com/xPROMSx/Xray-Auto-Lite/issues)
 

@@ -2,30 +2,45 @@
 
 [🇷🇺 Русский](README.md) · 🇬🇧 **English**
 
-<h1><img src="docs-site/assets/readme/lite-header-en.svg" alt="XRAY AUTO LITE. Your personal proxy server on a VPS" width="900"></h1>
+<img src="docs-site/assets/readme/architecture-en.png" alt="XRAY AUTO LITE. Your personal proxy server on a VPS. One or two domains, lightweight stack, updates and VPS security." width="900">
 
-**REALITY · XHTTP · SECURITY · UPDATE · TWPM**
+<h1 align="center">XRAY AUTO LITE</h1>
 
+<h2>Automated Xray-core and Nginx installation on a VPS</h2>
+
+<p>VLESS REALITY Vision · VLESS XHTTP TLS · Nginx</p>
+
+[![Install](https://img.shields.io/badge/Install-E28A23?style=for-the-badge)](#installation)
+[![Update](https://img.shields.io/badge/Update-287F78?style=for-the-badge)](#installation-vs-update)
 [![Support](https://img.shields.io/badge/Support-Donate-EA4AAA?style=for-the-badge)](#support-development)
+
+[![Ubuntu](https://img.shields.io/badge/Ubuntu-24.04%20%7C%2026.04-E95420?logo=ubuntu&logoColor=white)](#installation)
+[![Debian](https://img.shields.io/badge/Debian-13-A81D33?logo=debian&logoColor=white)](#installation)
 
 [📣 Telegram](https://t.me/promsdev) · [📦 Releases](https://github.com/xPROMSx/Xray-Auto-Lite/releases) · [🐛 Issues](https://github.com/xPROMSx/Xray-Auto-Lite/issues)
 
 </div>
 
-**XRAY AUTO LITE** is a free [Xray-core](https://github.com/XTLS/Xray-core) installer for running your own proxy on a VPS. No web panel, database or Docker. Choose one or two hostnames, configure the connections you need, and manage the server through a terminal menu.
+**XRAY AUTO LITE** is a free, lightweight [Xray-core](https://github.com/XTLS/Xray-core) installer for running your own proxy server on a VPS. It uses Xray and Nginx without a web panel, database or Docker. Use one domain for REALITY or XHTTP, or two for both connections. The installer sets up VPS security, certificates and routing, and a terminal-based manager handles ongoing maintenance.
+
+If you need a full-featured 3X-UI web panel, use [**3X-UI AUTO NGINX**](https://github.com/xPROMSx/3x-ui-auto-nginx).
+
+> [!IMPORTANT]
+> **Download the [latest manager](#download-manager) before installing, updating or managing your server.** Running a previously downloaded file does not update it. On an existing LITE installation, choose **4 - Update**, not **1 - Install**.
 
 <a id="why-this-project"></a>
 
 ## ✨ Why this project?
 
-- **Three installation profiles.** VLESS RAW REALITY Vision, VLESS XHTTP TLS, or both connections on the same VPS.
-- **Simple management.** An English and Russian terminal menu for creating, viewing, enabling, disabling and removing clients.
-- **Connection links and subscriptions.** VLESS links, RAW, JSON and Clash / Mihomo subscriptions, and QR codes for compatible client apps.
-- **Modern Nginx Stable.** Native HTTP/2 reverse proxying, complete cover websites and automatic Let's Encrypt certificate renewal.
-- **Preconfigured routing.** Blocks BitTorrent, access to private networks, and Russian IP addresses and domains according to routing rules.
-- **Security.** Xray runs as an unprivileged user and internal service ports stay private. Optional enhanced security includes SSH protection and automatic updates.
-- **Easy updates.** Update the manager, Xray-core and routing databases while retaining client data.
-- **Telegram Web Proxy Manager compatibility.** Run a separate Telegram proxy on the same VPS.
+- **Lightweight stack.** Xray-core and Nginx without a web panel, database or containers. Fewer background processes and components to maintain.
+- **One or two domains.** Choose VLESS RAW REALITY Vision or VLESS XHTTP TLS on one domain, or both connections on two domains sharing TCP port 443.
+- **Secure by default.** Xray runs as a dedicated unprivileged user, internal service ports stay private, and subscriptions are served over HTTPS.
+- **VPS protection.** A firewall preserves SSH access. Enhanced security, enabled by default, adds Fail2ban, encrypted DNS and automatic security updates for the OS and Nginx.
+- **Updates without reinstalling.** Get the latest manager, Xray-core and GeoIP / GeoSite databases while retaining settings, certificates and client data.
+- **Easy client management.** English and Russian terminal menus, VLESS links, QR codes, and RAW, JSON and Clash / Mihomo subscriptions.
+- **Modern Nginx Stable.** Native HTTP/2 reverse proxying, complete cover websites, and automatic Let's Encrypt certificate issuance and renewal.
+- **Preconfigured routing.** Blocks BitTorrent, access to private networks, and Russian IP addresses and domains according to the routing rules.
+- **Telegram Web Proxy Manager.** Run a separate Telegram proxy on the same VPS.
 
 The project is completely free, with no paid feature restrictions or mandatory subscriptions.
 
@@ -35,6 +50,7 @@ The project is completely free, with no paid feature restrictions or mandatory s
 
 <a id="installation"></a>
 <a id="quick-start"></a>
+<a id="download-manager"></a>
 
 ## 🚀 Getting started
 
@@ -61,10 +77,10 @@ The command downloads the latest published stable release. Installation requires
 
 Select **Install**, choose a connection profile, enter your hostnames and follow the manager's prompts. After installation, the manager displays the first client's links and subscriptions. QR codes are available under **Client management**.
 
-To open the manager again, run:
+To manage clients or reopen the manager, download the latest version using the same command:
 
 ```bash
-xray-auto-lite
+curl -fL https://github.com/xPROMSx/Xray-Auto-Lite/releases/latest/download/xray-latest.sh -o xray-latest.sh && bash xray-latest.sh
 ```
 
 <a id="connection-profiles"></a>
@@ -105,15 +121,15 @@ Official Nginx Stable provides native HTTP/2 reverse proxying. No additional web
 
 ## 🔄 Update
 
-Open the manager as root:
+Connect to the VPS over SSH as root and download the latest manager:
 
 ```bash
-xray-auto-lite
+curl -fL https://github.com/xPROMSx/Xray-Auto-Lite/releases/latest/download/xray-latest.sh -o xray-latest.sh && bash xray-latest.sh
 ```
 
-Select **Update**. The manager downloads the latest stable version and updates Xray-core and the GeoIP / GeoSite databases, retaining settings, certificates and client data. No reinstallation is needed.
+Select **4 - Update**. The manager downloads the latest stable version and updates Xray-core and the GeoIP / GeoSite databases, retaining settings, certificates and client data. No reinstallation is needed.
 
-Backup, restore, WARP and uninstall are planned for future releases.
+Backup, restore, WARP and uninstall through the manager are planned for future releases.
 
 <a id="telemt-web-manager"></a>
 
