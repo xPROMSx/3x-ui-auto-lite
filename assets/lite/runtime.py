@@ -116,7 +116,8 @@ def applying(stage, paths, services=('nginx.service', SERVICE, 'certbot.timer'),
                 operation(*args)
             except Exception as error:
                 failures.append(action)
-                detail = type(error).__name__ if verify_rollback is not None else str(error)
+                detail = (str(error) if verify_rollback is not None and action == 'verify restored stack'
+                          else type(error).__name__ if verify_rollback is not None else str(error))
                 print(f'XRAY AUTO LITE rollback: {action}: {detail}', file=sys.stderr)
 
         installation = 'nginx.service' in services and verify_rollback is None

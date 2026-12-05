@@ -622,10 +622,10 @@ def verify_update(profile, sha, mode):
                 if b'FAILED, ROLLBACK SUCCESS' not in output or marker.exists():
                     reported_unverified = b'FAILED, ROLLBACK UNVERIFIED' in output
                     injection_consumed = not marker.exists()
-                    rollback = re.findall(rb'XRAY AUTO LITE rollback: ([A-Za-z0-9 /._-]+): ([A-Za-z]+)', output)
+                    rollback = re.findall(rb'XRAY AUTO LITE rollback: ([A-Za-z0-9 /._-]+): ([^\r\n]+)', output)
                     rollback_step, rollback_error = (rollback[-1] if rollback else (b'unknown', b'unknown'))
                     rollback_step = rollback_step.decode('ascii').replace(' ', '_')
-                    rollback_error = rollback_error.decode('ascii')
+                    rollback_error = re.sub(rb'[^A-Za-z0-9._:/-]+', b'_', rollback_error).decode('ascii')
                     print('LITE probe failure: scenario=Update rollback '
                         f'reported_unverified={reported_unverified} '
                         f'injection_consumed={injection_consumed} '
