@@ -310,6 +310,9 @@ def main():
         with duration('Checks (including APT)'):
             require(f'python3 /root/lite/probe.py verify {profile} {sha} {mode}', 'TLS, firewall, transports and renewal',
                     timeout=900, input=b'\n'.join(links[:len(names)] + urls[:3]) + b'\n', security_output=output)
+        with duration('Update and saved connections'):
+            require(f'python3 /root/lite/probe.py update {profile} {sha} {mode}',
+                    'update and saved connections', timeout=900)
         with duration('Poweroff SSH'):
             ssh('systemctl poweroff')
         with duration('QEMU shutdown'):

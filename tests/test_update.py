@@ -1,0 +1,224 @@
+"""Focused tests for LITE update preparation and recovery."""
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'assets/lite'))
+import runtime
+import update
+
+
+class Update(unittest.TestCase):
+    def test_missing_installation_does_not_download(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(update, 'STATE', Path(tmp) / 'missing'), \
+             patch.object(update, 'download_geodata') as download:
+            with self.assertRaisesRegex(RuntimeError, 'Installation'):
+                update.update(Path(tmp), 'a' * 40, 'en', Path(tmp))
+            download.assert_not_called()
+
+    def test_wrong_identity_does_not_download(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'state.json').write_text(json.dumps({'identity': 'other'}))
+            with patch.object(update, 'STATE', root), patch.object(update, 'download_geodata') as download:
+                with self.assertRaisesRegex(RuntimeError, 'identity'):
+                    update.update(root, 'a' * 40, 'en', root)
+                download.assert_not_called()
+
+    def test_xray_version_reads_installed_binary(self):
+        result = subprocess.CompletedProcess([], 0, stdout='Xray 26.11.9 (Xray, Penetrates Everything.)\n')
+        with patch.object(update.subprocess, 'run', return_value=result):
+            self.assertEqual(update.installed_version(), '26.11.9')
+
+    def test_verification_rejects_exposed_state_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / 'state'
+            state_dir.mkdir(mode=0o755)
+            with patch.object(update, 'STATE', state_dir), patch.object(update, 'active', return_value=True), \
+                 patch.object(update, 'run'), patch.object(update, 'wait_xray'):
+                with self.assertRaisesRegex(update.UpdateError, 'incorrect owner or permissions'):
+                    update.verify_stack({'clients': []})
+
+    def test_geodata_failure_never_changes_live_files_for_either_binary_choice(self):
+        for current in (update.VERSION.removeprefix('v'), 'old-version'):
+            with self.subTest(current=current), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                state_dir, lib, stage = (root / name for name in ('state', 'lib', 'stage'))
+                for directory in (state_dir, lib, stage):
+                    directory.mkdir()
+                state = {'identity': 'xray-auto-lite', 'clients': []}
+                (state_dir / 'state.json').write_text(json.dumps(state))
+                for name in ('xray', 'geoip.dat', 'geosite.dat'):
+                    (lib / name).write_text('working ' + name)
+                def extract(_archive, payload):
+                    (payload / 'xray').write_text('candidate')
+                def geodata(payload):
+                    (payload / 'geoip.dat').write_text('new first database')
+                    raise RuntimeError('second database failed')
+                with patch.object(update, 'STATE', state_dir), patch.object(update, 'LIB', lib), \
+                     patch.object(update, 'installed_version', return_value=current), \
+                     patch.object(update, 'download') as download, \
+                     patch.object(update, 'extract_xray', side_effect=extract) as checked_archive, \
+                     patch.object(update, 'download_geodata', side_effect=geodata):
+                    with self.assertRaisesRegex(RuntimeError, 'second database failed'):
+                        update.update(root, 'a' * 40, 'en', stage)
+                self.assertEqual(download.call_count, int(current == 'old-version'))
+                self.assertEqual(checked_archive.call_count, int(current == 'old-version'))
+                for name in ('xray', 'geoip.dat', 'geosite.dat'):
+                    self.assertEqual((lib / name).read_text(), 'working ' + name)
+                self.assertEqual(json.loads((state_dir / 'state.json').read_text()), state)
+
+    def test_strict_rollback_restores_files_and_verifies(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            live = root / 'config'
+            live.write_text('before')
+            real = subprocess.run
+            def command(args, **kwargs):
+                if args[0] == 'systemctl':
+                    return subprocess.CompletedProcess(args, 0)
+                return real(args, **kwargs)
+            with patch.object(runtime, 'active', return_value=True), \
+                 patch.object(runtime, 'systemctl'), patch.object(runtime.subprocess, 'run', side_effect=command):
+                def verify(before):
+                    self.assertEqual(live.read_text(), 'before')
+                    self.assertTrue(before[runtime.SERVICE][0])
+                with self.assertRaisesRegex(RuntimeError, 'application failed'):
+                    with runtime.applying(root, [live], (runtime.SERVICE,), verify_rollback=verify):
+                        live.write_text('after')
+                        raise RuntimeError('application failed')
+            self.assertEqual((root / 'previous' / '0').read_text(), 'before')
+
+    def test_strict_rollback_failure_retains_recovery_copy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            live = root / 'config'
+            live.write_text('before')
+            real = subprocess.run
+            def command(args, **kwargs):
+                if args[0] == 'systemctl':
+                    return subprocess.CompletedProcess(args, 0)
+                return real(args, **kwargs)
+            with patch.object(runtime, 'active', return_value=True), \
+                 patch.object(runtime, 'systemctl'), patch.object(runtime.subprocess, 'run', side_effect=command):
+                def verify(_before):
+                    raise RuntimeError('fixture health failure')
+                with self.assertRaises(runtime.RollbackUnverified):
+                    with runtime.applying(root, [live], (runtime.SERVICE,), verify_rollback=verify):
+                        live.write_text('after')
+                        raise RuntimeError('application failed')
+            self.assertEqual((root / 'previous' / '0').read_text(), 'before')
+
+    def test_sigterm_during_application_runs_verified_rollback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            live = root / 'config'
+            live.write_text('before')
+            real = subprocess.run
+            def command(args, **kwargs):
+                if args[0] == 'systemctl':
+                    return subprocess.CompletedProcess(args, 0)
+                return real(args, **kwargs)
+            def interrupted(_signal, _frame):
+                raise InterruptedError('terminated')
+            previous = signal.signal(signal.SIGTERM, interrupted)
+            try:
+                with patch.object(runtime, 'active', return_value=True), \
+                     patch.object(runtime, 'systemctl'), patch.object(runtime.subprocess, 'run', side_effect=command):
+                    def verify(_before):
+                        self.assertEqual(live.read_text(), 'before')
+                    with self.assertRaises(InterruptedError):
+                        with runtime.applying(root, [live], (runtime.SERVICE,), verify_rollback=verify):
+                            live.write_text('after')
+                            os.kill(os.getpid(), signal.SIGTERM)
+            finally:
+                signal.signal(signal.SIGTERM, previous)
+            self.assertEqual(live.read_text(), 'before')
+
+    def test_apply_preserves_client_state_and_disabled_subscription(self):
+        from contextlib import ExitStack
+        from types import ModuleType, SimpleNamespace
+        import clients
+        from config import xray_config
+
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            root = Path(tmp)
+            names = ('STATE', 'LIB', 'RUNTIME', 'WEB', 'NGINX_HTTP', 'NGINX_STREAM',
+                     'UNIT', 'TMPFILES', 'HOOK', 'MANAGER')
+            locations = {name: root / name.lower() for name in names}
+            for name in ('STATE', 'LIB', 'RUNTIME', 'WEB'):
+                locations[name].mkdir()
+            subroot = root / 'subscriptions'
+            subroot.mkdir()
+            stage = root / 'stage'
+            stage.mkdir()
+            state = {'identity': 'xray-auto-lite', 'source_sha': 'old', 'geodata_release': 'old',
+                     'other': {'preserved': True}, 'profile': 'xhttp',
+                     'clients': [{'name': 'on', 'uuid': 'a', 'enabled': True, 'subscription_token': 'a' * 48},
+                                 {'name': 'off', 'uuid': 'b', 'enabled': False, 'subscription_token': 'b' * 48}],
+                     'xhttp': {'domain': 'x.example.test', 'path': '/secret/',
+                               'cover': {'template': 'A1', 'indices': [0, 0, 0, 0]}}}
+            (locations['STATE'] / 'state.json').write_text(json.dumps(state))
+            (locations['RUNTIME'] / 'config.json').write_text(json.dumps(xray_config(state)))
+            for name in ('xray', 'geoip.dat', 'geosite.dat'):
+                (locations['LIB'] / name).write_text('old')
+            source = root / 'source'
+            (source / 'assets/lite').mkdir(parents=True)
+            (source / 'xray-latest.sh').write_text('manager')
+            (source / 'assets/lite/config.py').write_text('module')
+            generate = ModuleType('generate')
+            generate.selection = lambda _code, _indices: [0, 0, 0, 0]
+            def cover(_code, target, _indices):
+                target.mkdir(parents=True)
+                (target / 'index.html').write_text('cover')
+            generate.generate = cover
+            check = ModuleType('check')
+            check.check_site = lambda _path: ([], None, None)
+            stack.enter_context(patch.dict(sys.modules, {'generate': generate, 'check': check}))
+            for name, path in locations.items():
+                stack.enter_context(patch.object(update, name, path))
+            stack.enter_context(patch.object(clients, 'SUBSCRIPTION_ROOT', subroot))
+            stack.enter_context(patch.object(update.os, 'chown'))
+            stack.enter_context(patch.object(update, 'installed_version', return_value=update.VERSION.removeprefix('v')))
+            def geodata(payload):
+                for name in ('geoip.dat', 'geosite.dat'):
+                    (payload / name).write_text('new ' + name)
+                return 'new-release'
+            stack.enter_context(patch.object(update, 'download_geodata', side_effect=geodata))
+            stack.enter_context(patch.object(update, 'check_xray'))
+            def nginx_candidate(folder, *_args):
+                paths = folder / 'http', folder / 'stream'
+                for path in paths:
+                    path.write_text('candidate')
+                return paths
+            stack.enter_context(patch.object(update, 'prepare_nginx', side_effect=nginx_candidate))
+            stack.enter_context(patch.object(update.grp, 'getgrgid', return_value=SimpleNamespace(gr_name='nginx')))
+            stack.enter_context(patch.object(update, 'systemctl'))
+            stack.enter_context(patch.object(update, 'verify_stack'))
+            real_run = update.run
+            def command(*args, **kwargs):
+                if args[0] == 'nginx':
+                    return None
+                return real_run(*args, **kwargs)
+            stack.enter_context(patch.object(update, 'run', side_effect=command))
+            stack.enter_context(patch.object(runtime, 'active', return_value=True))
+            real_subprocess = subprocess.run
+            def process(args, **kwargs):
+                if args[0] == 'systemctl':
+                    return subprocess.CompletedProcess(args, 0)
+                return real_subprocess(args, **kwargs)
+            stack.enter_context(patch.object(runtime.subprocess, 'run', side_effect=process))
+            update.update(source, 'f' * 40, 'en', stage)
+            new_state = json.loads((locations['STATE'] / 'state.json').read_text())
+            expected = dict(state, source_sha='f' * 40, geodata_release='new-release')
+            self.assertEqual(new_state, expected)
+            self.assertTrue((subroot / ('a' * 48) / 'raw.txt').is_file())
+            self.assertFalse((subroot / ('b' * 48)).exists())
+            self.assertEqual((locations['LIB'] / 'geoip.dat').read_text(), 'new geoip.dat')
+            self.assertEqual((locations['LIB'] / 'geosite.dat').read_text(), 'new geosite.dat')

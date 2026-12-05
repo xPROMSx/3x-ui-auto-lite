@@ -90,13 +90,15 @@ class Foundation(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_bilingual_menu_and_interactive_entrypoint(self):
-        for choice, label in (('1', 'MAIN MENU'), ('2', 'ГЛАВНОЕ МЕНЮ')):
+        for choice, label, update in (('1', 'MAIN MENU', '4. Update'),
+                                      ('2', 'ГЛАВНОЕ МЕНЮ', '4. Обновление')):
             result = self.shell('select_language && manager_menu', input=choice + '\n0\n')
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn('XRAY AUTO LITE (dev)', result.stdout)
             self.assertIn('github.com/xPROMSx/Xray-Auto-Lite', result.stdout)
             self.assertIn(label, result.stdout)
             self.assertIn('3. Telegram Web Proxy Manager', result.stdout)
+            self.assertIn(update, result.stdout)
         result = self.shell(
             'telegram_manager_action() { printf "TWPM selected\\n"; }; '
             'select_language && manager_menu', input='1\n3\n0\n')
@@ -105,6 +107,18 @@ class Foundation(unittest.TestCase):
         result = subprocess.run(['bash', str(SCRIPT), '-install', 'y'], capture_output=True, text=True, timeout=5)
         self.assertEqual(result.returncode, 2)
         self.assertIn('Run the manager interactively', result.stderr)
+
+    def test_update_uses_shared_lock_and_selected_sha_without_menu_input(self):
+        with tempfile.TemporaryDirectory() as folder:
+            state = Path(folder) / 'state.json'
+            state.write_text('{}')
+            result = self.shell('LITE_STATE_DIR="$1"; check_platform() { :; }; '
+                'acquire_stack_lock() { printf "lock\\n"; }; '
+                'download_project_source() { mkdir -p "$1/assets/lite"; '
+                'printf "import sys; print(sys.argv[1]); print(repr(sys.stdin.read()))\\n" > "$1/assets/lite/update.py"; }; '
+                'update_stack', folder, ref=SHA, input='next-menu-choice\n')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.splitlines(), ['lock', SHA, "''"])
 
     def test_twpm_first_install_requires_healthy_lite_stack(self):
         with tempfile.TemporaryDirectory() as folder:

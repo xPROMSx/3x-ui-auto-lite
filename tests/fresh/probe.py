@@ -541,6 +541,8 @@ def transports(uris, roles, profiles, clash, state, urls):
             server.shutdown()
             thread.join()
             hosts.write_text(original_hosts)
+            run('ip', 'addr', 'del', FIXTURE_IP + '/32', 'dev', 'lo')
+            run('ip', 'addr', 'del', '77.88.55.88/32', 'dev', 'lo')
 
 
 def verify_saved_subscriptions(snapshot, state, roles):
@@ -550,7 +552,123 @@ def verify_saved_subscriptions(snapshot, state, roles):
     assert [base64.b64encode(payload).decode() for payload in data] == saved['payloads']
 
 
-def verify_reboot_routing(snapshot, roles):
+def verify_update(profile, sha, mode):
+    roles = tuple(['reality', 'xhttp'] if profile == 'both' else [profile])
+    snapshot = Path('/root/lite/state-after-check.json')
+    saved = json.loads(snapshot.read_text())
+    before = json.loads(STATE.read_text())
+    if profile == 'both':
+        sys.path.insert(0, '/usr/local/lib/xray-auto-lite')
+        import clients
+        extra = clients.new_client('Update disabled', before['clients'])
+        extra['enabled'] = False
+        before['clients'].append(extra)
+        clients.apply_client(before, extra)
+    before['source_sha'] = '0' * 40
+    STATE.write_text(json.dumps(before))
+    # A disposable stale own file proves that both databases are published again.
+    geoip = Path('/usr/local/lib/xray-auto-lite/geoip.dat')
+    geosite = Path('/usr/local/lib/xray-auto-lite/geosite.dat')
+    old_geoip, old_geosite = geoip.read_bytes(), geosite.read_bytes()
+    geoip.write_bytes(b'stale fixture')
+    geosite.write_bytes(b'stale fixture')
+
+    def manager_update(fail_start=False):
+        env = {**os.environ, 'NO_COLOR': '1', 'XRAY_AUTO_REF': sha}
+        if fail_start:
+            wrapper = Path('/root/lite/update-fixture')
+            wrapper.mkdir(exist_ok=True)
+            marker = wrapper / 'fail-once'
+            marker.touch()
+            systemctl = wrapper / 'systemctl'
+            systemctl.write_text('#!/bin/sh\n'
+                                 'if [ "$1" = start ] && [ "$2" = xray-auto-lite.service ] '
+                                 '&& [ -f /root/lite/update-fixture/fail-once ]; then\n'
+                                 '  rm -f /root/lite/update-fixture/fail-once\n  exit 1\nfi\n'
+                                 'exec /usr/bin/systemctl "$@"\n')
+            systemctl.chmod(0o755)
+            env['PATH'] = str(wrapper) + ':' + env['PATH']
+        master, slave = pty.openpty()
+        process = subprocess.Popen(['/usr/local/sbin/xray-auto-lite'], stdin=slave, stdout=slave, stderr=slave,
+                                   env=env)
+        os.close(slave)
+        def until(marker, timeout=360):
+            data = bytearray()
+            deadline = time.monotonic() + timeout
+            while marker not in data and time.monotonic() < deadline:
+                if select.select([master], [], [], 1)[0]:
+                    try:
+                        data.extend(os.read(master, 65536))
+                    except OSError:
+                        break
+            if marker not in data:
+                raise RuntimeError('Update manager did not reach expected stage')
+            return bytes(data)
+        try:
+            until(b'Select / ')
+            os.write(master, b'1\n')
+            until(b'Select an option: ')
+            os.write(master, b'4\n')
+            output = until(b'Select an option: ')
+            if fail_start:
+                assert b'FAILED, ROLLBACK SUCCESS' in output and not marker.exists()
+            else:
+                assert b'SUCCESS' in output and b'FAILED' not in output
+            os.write(master, b'0\n')
+            process.wait(timeout=10)
+            assert process.returncode == 0
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                process.wait(timeout=10)
+            os.close(master)
+
+    manager_update()
+    state = json.loads(STATE.read_text())
+    assert state['source_sha'] == sha and state['geodata_release']
+    assert {k: v for k, v in state.items() if k not in ('source_sha', 'geodata_release')} == {
+        k: v for k, v in before.items() if k not in ('source_sha', 'geodata_release')}
+    assert geoip.read_bytes() != b'stale fixture' and geosite.read_bytes() != b'stale fixture'
+    # If the release did not change, the original checked databases return exactly.
+    if state['geodata_release'] == before['geodata_release']:
+        assert geoip.read_bytes() == old_geoip and geosite.read_bytes() == old_geosite
+    saved['state'] = state
+    snapshot.write_text(json.dumps(saved))
+    snapshot.chmod(0o600)
+    verify_saved_subscriptions(snapshot, state, roles)
+    verify_reboot_routing(snapshot, roles)
+    if profile == 'both':
+        assert not (Path('/var/www/xray-auto-lite-subscriptions') / extra['subscription_token']).exists()
+        from connections import links, subscription_urls
+        enabled_copy = dict(extra, enabled=True)
+        denied_uris = links(state, enabled_copy)
+        for url in subscription_urls(state, enabled_copy).values():
+            try:
+                build_opener(ProxyHandler({})).open(url, timeout=10)
+            except HTTPError as error:
+                assert error.code == 404
+            else:
+                raise AssertionError('disabled subscription was accessible')
+        verify_reboot_routing(snapshot, roles, denied_uris)
+        manager_update()
+        assert json.loads(STATE.read_text()) == state
+        runtime = Path('/etc/xray-auto-lite-runtime/config.json')
+        runtime.write_text(runtime.read_text() + '\n')
+        old_runtime = runtime.read_bytes()
+        before_geoip, before_geosite = geoip.read_bytes(), geosite.read_bytes()
+        manager_update(fail_start=True)
+        assert runtime.read_bytes() == old_runtime
+        assert geoip.read_bytes() == before_geoip and geosite.read_bytes() == before_geosite
+        assert json.loads(STATE.read_text()) == state
+        verify_saved_subscriptions(snapshot, state, roles)
+        verify_reboot_routing(snapshot, roles)
+    if mode == 'compatibility':
+        for name, value in FOREIGN.items():
+            assert Path(name).read_text() == value
+        verify_twpm_sni_route()
+
+
+def verify_reboot_routing(snapshot, roles, denied_uris=()):
     class Origin(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
             pass
@@ -576,11 +694,15 @@ def verify_reboot_routing(snapshot, roles):
                         assert run(*curl[:-1], 'http://allowed-route.lite.example:18081/').stdout == b'ok'
                         assert run(*curl[:-1], 'http://yandex.ru:18081/', check=False).returncode != 0
                         assert run(*curl[:-1], 'http://127.0.0.1:18081/', check=False).returncode != 0
+                for uri, role in zip(denied_uris, roles):
+                    with client(uri, role) as curl:
+                        assert run(*curl[:-1], 'http://allowed-route.lite.example:18081/', check=False).returncode != 0
             finally:
                 server.shutdown()
                 worker.join()
     finally:
         hosts.write_text(previous)
+        run('ip', 'addr', 'del', FIXTURE_IP + '/32', 'dev', 'lo')
 
 
 def verify_security(reboot):
@@ -796,6 +918,9 @@ def verify(profile, sha, mode, reboot):
     assert subroot.stat().st_mode & 0o777 == 0o750
     for client_entry in state['clients']:
         folder = subroot / client_entry['subscription_token']
+        if not client_entry['enabled']:
+            assert not folder.exists()
+            continue
         assert folder.stat().st_uid == 0 and folder.stat().st_gid == nginx_gid
         assert folder.stat().st_mode & 0o777 == 0o750
         assert all(item.stat().st_uid == 0 and item.stat().st_gid == nginx_gid and
@@ -877,6 +1002,8 @@ def verify(profile, sha, mode, reboot):
 if __name__ == '__main__':
     if sys.argv[1] == 'seed':
         seed()
+    elif sys.argv[1] == 'update':
+        verify_update(sys.argv[2], sys.argv[3], sys.argv[4])
     else:
         try:
             verify(sys.argv[2], sys.argv[3], sys.argv[4], reboot=sys.argv[1] == 'reboot')

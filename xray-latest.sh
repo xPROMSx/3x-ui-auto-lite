@@ -107,6 +107,14 @@ pin_project_source() {
     GITHUB_RAW="https://raw.githubusercontent.com/xPROMSx/Xray-Auto-Lite/$PROJECT_REF"
 }
 
+download_project_source() {
+    local stage=$1
+    curl -q -fsSL --connect-timeout 15 --max-time 180 \
+        "https://codeload.github.com/xPROMSx/Xray-Auto-Lite/tar.gz/$PROJECT_REF" \
+        -o "$stage/source.tar.gz" || { msg_err "Cannot download LITE source $PROJECT_REF."; return 1; }
+    tar -xzf "$stage/source.tar.gz" -C "$stage" --strip-components=1
+}
+
 check_os() {
     local os_id='' os_version='' key value
     while IFS='=' read -r key value || [[ -n "$key" ]]; do
@@ -256,18 +264,32 @@ install_stack() (
     pin_project_source || return
     stage=$(mktemp -d) || return
     trap 'rm -rf -- "$stage"' EXIT
-    curl -q -fsSL --connect-timeout 15 --max-time 180 \
-        "https://codeload.github.com/xPROMSx/Xray-Auto-Lite/tar.gz/$PROJECT_REF" \
-        -o "$stage/source.tar.gz" || { msg_err "Cannot download LITE source $PROJECT_REF."; return 1; }
-    tar -xzf "$stage/source.tar.gz" -C "$stage" --strip-components=1 || return
+    download_project_source "$stage" || return
     python3 "$stage/assets/lite/install.py" "$PROJECT_REF" "$UI_LANG" "--security=$security" "${domains[@]}"
+)
+
+update_stack() (
+    local stage
+    check_platform || { ui_text 'FAILED before application.\n' 'ОШИБКА до применения.\n'; return 1; }
+    if [[ ! -r $LITE_STATE_DIR/state.json ]]; then
+        ui_text 'Run Installation first.\n' 'Сначала выполните установку.\n'
+        ui_text 'FAILED before application.\n' 'ОШИБКА до применения.\n'
+        return 1
+    fi
+    exec </dev/null
+    acquire_stack_lock || { ui_text 'FAILED before application.\n' 'ОШИБКА до применения.\n'; return 1; }
+    pin_project_source || { ui_text 'FAILED before application.\n' 'ОШИБКА до применения.\n'; return 1; }
+    stage=$(mktemp -d) || { ui_text 'FAILED before application.\n' 'ОШИБКА до применения.\n'; return 1; }
+    trap 'rm -rf -- "$stage"' EXIT
+    download_project_source "$stage" || { ui_text 'FAILED before application.\n' 'ОШИБКА до применения.\n'; return 1; }
+    python3 "$stage/assets/lite/update.py" "$PROJECT_REF" "$UI_LANG"
 )
 
 manager_menu() {
     local choice
     while true; do
         ui_header "$(ui_text 'MAIN MENU' 'ГЛАВНОЕ МЕНЮ')" 1
-        ui_text '\n  1. Install\n  2. Client management\n  3. Telegram Web Proxy Manager\n' '\n  1. Установить\n  2. Управление клиентами\n  3. Telegram Web Proxy Manager\n'
+        ui_text '\n  1. Install\n  2. Client management\n  3. Telegram Web Proxy Manager\n  4. Update\n' '\n  1. Установить\n  2. Управление клиентами\n  3. Telegram Web Proxy Manager\n  4. Обновление\n'
         ui_back "$(ui_text '  0. Exit' '  0. Выход')"
         printf '\n'; ui_prompt
         IFS= read -r choice || return 0
@@ -276,6 +298,7 @@ manager_menu() {
             1) install_stack || ui_text 'Installation failed.\n' 'Установка завершилась ошибкой.\n' ;;
             2) client_management || : ;;
             3) telegram_manager_action || : ;;
+            4) update_stack || : ;;
             *) ui_text 'Invalid selection.\n' 'Неверный выбор.\n' ;;
         esac
     done

@@ -1,0 +1,236 @@
+"""Update the installed LITE stack from one pinned source tree."""
+# Copyright (C) 2026 xPROMSx contributors
+# SPDX-License-Identifier: GPL-3.0-only
+import filecmp
+import grp
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+
+import clients
+from config import save_state, xray_config
+from connections import SUBSCRIPTION_FILES
+from install import (ARCHIVE, DEPLOY_HOOK, DownloadError, HOOK, LIB, MANAGER, NGINX_HTTP,
+                     NGINX_STREAM, RUNTIME, SERVICE, STATE, TMPFILES, UNIT, VERSION, WEB,
+                     download, download_geodata, extract_xray, prepare_nginx, service_unit,
+                     tmpfiles_content)
+from runtime import CommandError, RollbackUnverified, active, applying, check_xray, remove, run, systemctl, wait_xray
+
+
+class UpdateError(RuntimeError):
+    pass
+
+
+def same(path, candidate):
+    return path.is_file() and filecmp.cmp(path, candidate, shallow=False)
+
+
+def publish_file(source, destination, mode, gid=None):
+    owner = 0 if gid is None else gid
+    if (same(destination, source) and destination.stat().st_mode & 0o777 == mode
+            and destination.stat().st_uid == 0 and destination.stat().st_gid == owner):
+        return False
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=destination.parent, prefix='.lite-')
+    try:
+        with os.fdopen(fd, 'wb') as output, source.open('rb') as data:
+            shutil.copyfileobj(data, output)
+        os.chown(name, 0, owner)
+        os.chmod(name, mode)
+        os.replace(name, destination)
+    finally:
+        Path(name).unlink(missing_ok=True)
+    return True
+
+
+def installed_version():
+    result = subprocess.run([LIB / 'xray', 'version'], text=True, capture_output=True, check=False)
+    match = re.match(r'Xray\s+(\S+)', result.stdout)
+    return match.group(1) if result.returncode == 0 and match else None
+
+
+def verify_stack(state, before=None):
+    services = ('nginx.service', SERVICE)
+    for unit in services:
+        expected = True if before is None else before[unit][0]
+        if active(unit) != expected:
+            raise RuntimeError(f'{unit}: unexpected service state')
+    run('nginx', '-t', '-q', private=True, label='nginx -t')
+    if before is None or before[SERVICE][0]:
+        wait_xray(role for role in ('reality', 'xhttp') if role in state)
+    if before is None:
+        def private(path, mode, gid=0, label=None):
+            try:
+                info = path.stat()
+            except FileNotFoundError:
+                raise UpdateError(f'{label or path}: missing') from None
+            if (info.st_uid, info.st_gid, info.st_mode & 0o777) != (0, gid, mode):
+                raise UpdateError(f'{label or path}: incorrect owner or permissions')
+        private(STATE, 0o700)
+        private(STATE / 'state.json', 0o600)
+        private(RUNTIME, 0o750, RUNTIME.stat().st_gid)
+        private(RUNTIME / 'config.json', 0o640, RUNTIME.stat().st_gid)
+        for path, mode in ((LIB / 'xray', 0o755), (LIB / 'geoip.dat', 0o644),
+                           (LIB / 'geosite.dat', 0o644), (UNIT, 0o644), (HOOK, 0o755),
+                           (MANAGER, 0o755), (NGINX_HTTP, 0o600), (NGINX_STREAM, 0o644)):
+            private(path, mode)
+        gid = clients.SUBSCRIPTION_ROOT.stat().st_gid
+        private(clients.SUBSCRIPTION_ROOT, 0o750, gid)
+        for client in state['clients']:
+            folder = clients.SUBSCRIPTION_ROOT / client['subscription_token']
+            if not client['enabled']:
+                if folder.exists():
+                    raise UpdateError('disabled subscription is present')
+                continue
+            private(folder, 0o750, gid, 'subscription directory')
+            for name in SUBSCRIPTION_FILES:
+                private(folder / name, 0o640, gid, 'subscription file')
+        for role in ('reality', 'xhttp'):
+            if role in state and not (WEB / role / 'index.html').is_file():
+                raise UpdateError(f'cover {role}: index.html missing')
+
+
+def update(source, sha, language, stage):
+    ru = language == 'ru'
+    def phase(en, russian):
+        print(russian if ru else en, flush=True)
+    phase('Preparation', 'Подготовка')
+    state_file = STATE / 'state.json'
+    if not state_file.is_file():
+        raise UpdateError('Сначала выполните установку.' if ru else 'Run Installation first.')
+    state = json.loads(state_file.read_text())
+    if state.get('identity') != 'xray-auto-lite':
+        raise UpdateError('state.json: identity is not xray-auto-lite')
+    payload = stage / 'payload'
+    payload.mkdir()
+    binary = LIB / 'xray'
+    if installed_version() != VERSION.removeprefix('v'):
+        archive = stage / ARCHIVE
+        download(f'https://github.com/XTLS/Xray-core/releases/download/{VERSION}/{ARCHIVE}', archive,
+                 component='Xray archive')
+        extract_xray(archive, payload)
+        binary = payload / 'xray'
+    release = download_geodata(payload)
+    runtime = stage / 'config.json'
+    save_state(runtime, xray_config(state))
+    tools = source / 'assets/cover-sites/tools'
+    sys.path.insert(0, str(tools))
+    from generate import generate, selection
+    from check import check_site
+    covers = stage / 'covers'
+    for role in ('reality', 'xhttp'):
+        if role in state:
+            cover = state[role]['cover']
+            indices = selection(cover['template'], ':'.join(map(str, cover['indices'])))
+            generate(cover['template'], covers / role, indices)
+            problems, _, _ = check_site(covers / role)
+            if problems:
+                raise RuntimeError(f'Cover validation for {role}: {problems[0]}')
+    subroot = stage / 'subscriptions'
+    gid = clients.SUBSCRIPTION_ROOT.stat().st_gid
+    original_subroot = clients.SUBSCRIPTION_ROOT
+    try:
+        clients.SUBSCRIPTION_ROOT = subroot
+        clients.initialize_subscriptions(state, gid)
+    finally:
+        clients.SUBSCRIPTION_ROOT = original_subroot
+    phase('Validation', 'Проверка')
+    check_xray(binary, runtime, state, payload)
+    http, stream = prepare_nginx(stage, state, True, set())
+    nginx_group = grp.getgrgid(gid).gr_name
+    unit = stage / 'unit'
+    unit.write_text(service_unit('xhttp' in state))
+    tmpfiles = stage / 'tmpfiles'
+    if 'xhttp' in state:
+        tmpfiles.write_text(tmpfiles_content(nginx_group))
+    hook = stage / 'hook'
+    hook.write_text(DEPLOY_HOOK)
+    paths = [LIB, RUNTIME / 'config.json', STATE / 'state.json', NGINX_HTTP, NGINX_STREAM,
+             UNIT, TMPFILES, HOOK, MANAGER, WEB, original_subroot]
+    phase('Update', 'Обновление')
+    with applying(stage, paths, ('nginx.service', SERVICE),
+                  verify_rollback=lambda before: verify_stack(state, before)):
+        (stage / 'applying').touch()
+        unit_changed = not same(UNIT, unit) or ('xhttp' in state and not same(TMPFILES, tmpfiles))
+        xray_changed = (binary != LIB / 'xray' or not same(LIB / 'geoip.dat', payload / 'geoip.dat')
+                        or not same(LIB / 'geosite.dat', payload / 'geosite.dat')
+                        or not same(RUNTIME / 'config.json', runtime) or unit_changed)
+        nginx_changed = not same(NGINX_HTTP, http) or not same(NGINX_STREAM, stream)
+        if xray_changed:
+            systemctl('stop', SERVICE)
+        if binary != LIB / 'xray':
+            publish_file(binary, LIB / 'xray', 0o755)
+        for name in ('geoip.dat', 'geosite.dat'):
+            publish_file(payload / name, LIB / name, 0o644)
+        publish_file(runtime, RUNTIME / 'config.json', 0o640, RUNTIME.stat().st_gid)
+        for module in (source / 'assets/lite').glob('*.py'):
+            publish_file(module, LIB / module.name, 0o644)
+        publish_file(source / 'xray-latest.sh', MANAGER, 0o755)
+        publish_file(hook, HOOK, 0o755)
+        publish_file(unit, UNIT, 0o644)
+        if 'xhttp' in state:
+            publish_file(tmpfiles, TMPFILES, 0o644)
+        else:
+            TMPFILES.unlink(missing_ok=True)
+        if unit_changed:
+            systemctl('daemon-reload')
+        publish_file(http, NGINX_HTTP, 0o600)
+        publish_file(stream, NGINX_STREAM, 0o644)
+        remove(WEB)
+        shutil.copytree(covers, WEB)
+        WEB.chmod(0o755)
+        for entry in WEB.rglob('*'):
+            entry.chmod(0o755 if entry.is_dir() else 0o644)
+        remove(original_subroot)
+        run('cp', '-a', '--', subroot, original_subroot, private=True)
+        if xray_changed:
+            systemctl('start', SERVICE)
+        if nginx_changed:
+            run('nginx', '-t', '-q', private=True, label='nginx -t')
+            systemctl('reload', 'nginx.service')
+        phase('Verification', 'Проверка работоспособности')
+        verify_stack(state)
+        state['source_sha'] = sha
+        state['geodata_release'] = release
+        save_state(state_file, state)
+    phase('SUCCESS', 'SUCCESS')
+
+
+def main():
+    source = Path(__file__).resolve().parents[2]
+    sha, language = sys.argv[1:3]
+    stage = Path(tempfile.mkdtemp(prefix='xray-lite-update-'))
+    preserve = False
+    def interrupted(signum, _frame):
+        raise InterruptedError(f'signal {signum}')
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, interrupted)
+    try:
+        update(source, sha, language, stage)
+    except RollbackUnverified as error:
+        preserve = True
+        explanation = 'ОШИБКА, ОТКАТ НЕ ПОДТВЕРЖДЁН' if language == 'ru' else 'FAILED, ROLLBACK UNVERIFIED'
+        print(f'{explanation}: {error}', file=sys.stderr)
+        return 1
+    except Exception as error:
+        if (stage / 'applying').exists():
+            result = 'ОШИБКА, ОТКАТ УСПЕШЕН' if language == 'ru' else 'FAILED, ROLLBACK SUCCESS'
+        else:
+            result = 'ОШИБКА до применения' if language == 'ru' else 'FAILED before application'
+        detail = f': {error}' if isinstance(error, (CommandError, DownloadError, UpdateError)) else ''
+        print(f'{result}: {type(error).__name__}{detail}', file=sys.stderr)
+        return 1
+    finally:
+        if not preserve:
+            shutil.rmtree(stage)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
