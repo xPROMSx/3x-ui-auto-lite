@@ -231,8 +231,19 @@ def installer_failure(output):
         kind, file = failure['type'], failure['file']
         if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', kind) and re.fullmatch(r'[a-z_]+\.py', file):
             details.append(f'{kind} at {file}:{int(failure["line"])}')
+        download = failure.get('download')
+        if isinstance(download, dict):
+            component, code, status, category = (download.get('component'), download.get('curl_exit'),
+                                                  download.get('http_status'), download.get('category'))
+            categories = {'http_transient', 'http_error', 'network', 'tls_error', 'curl_error'}
+            if (isinstance(component, str) and re.fullmatch(r'[A-Za-z0-9 _.-]{1,48}', component)
+                    and type(code) is int and isinstance(category, str) and category in categories):
+                details.append(f'{component} curl_exit={code}')
+                details.append(f'http_status={status}' if type(status) is int and 100 <= status <= 599
+                               else 'http_status=none (no HTTP response)')
+                details.append(f'category={category}')
         for field in ('errno', 'exit'):
-            if type(failure.get(field)) is int:
+            if not (field == 'exit' and isinstance(download, dict)) and type(failure.get(field)) is int:
                 details.append(f'{field}={failure[field]}')
         break
     statuses = ', '.join(f'{name}={value}' for name, value in security_results(output).items())

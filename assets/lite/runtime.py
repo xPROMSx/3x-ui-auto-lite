@@ -18,17 +18,19 @@ SOCKET_DIR = Path('/run/xray-auto-lite-socket')
 SERVICE = 'xray-auto-lite.service'
 
 class CommandError(RuntimeError):
-    def __init__(self, component, code, reason=None):
+    def __init__(self, component, code, reason=None, output=None):
         self.returncode = code
+        self.output = output
         super().__init__(f'{component} failed (exit {code})' + (f': {reason}' if reason else ''))
 
 
-def run(*args, capture=False, private=False, env=None, label=None):
+def run(*args, capture=False, capture_error=False, private=False, env=None, label=None):
     process = subprocess.run(args, text=True, env=env, check=False, stdin=subprocess.DEVNULL,
                              stdout=subprocess.PIPE if capture else subprocess.DEVNULL if private else None,
                              stderr=subprocess.DEVNULL if private else None)
     if process.returncode:
-        raise CommandError(label or args[0], process.returncode)
+        raise CommandError(label or args[0], process.returncode,
+                           output=process.stdout if capture_error else None)
     return process.stdout if capture else None
 
 

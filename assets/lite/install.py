@@ -42,9 +42,41 @@ INSTALL_PACKAGES = ['ca-certificates', 'curl', 'gpg', 'certbot', 'ufw', 'qrencod
 WORKER = 'xray-auto-lite'
 
 
-def download(url, path):
-    run('curl', '-q', '-fsSL', '--connect-timeout', '15', '--max-time', '180',
-        '-o', path, url, label=f'Download {url}')
+class DownloadError(RuntimeError):
+    def __init__(self, component, curl_exit, http_status):
+        self.component = component
+        self.curl_exit = curl_exit
+        self.returncode = curl_exit
+        self.http_status = http_status
+        transient = {408, 429, 500, 502, 503, 504, 522, 524}
+        if http_status is not None:
+            self.category = 'http_transient' if http_status in transient else 'http_error'
+            status = f'HTTP {http_status}'
+        else:
+            self.category = ('network' if curl_exit in (5, 6, 7, 18, 28, 52, 55, 56, 92)
+                             else 'tls_error' if curl_exit in (35, 51, 58, 60, 77)
+                             else 'curl_error')
+            status = 'HTTP status unavailable (no HTTP response)'
+        super().__init__(f'{component}: curl exit {curl_exit}; {status}; category={self.category}')
+
+    def diagnostic(self):
+        return {'component': self.component, 'curl_exit': self.curl_exit,
+                'http_status': self.http_status, 'category': self.category}
+
+
+def download(url, path, component=None):
+    component = component or path.name
+    try:
+        status = run('curl', '-q', '-fsSL', '--retry', '2', '--retry-max-time', '60',
+                     '--connect-timeout', '15', '--max-time', '180', '--write-out', '%{http_code}',
+                     '-o', path, url, capture=True, capture_error=True,
+                     label=f'Download {component}')
+    except CommandError as error:
+        match = re.fullmatch(r'[0-9]{3}', error.output or '')
+        http_status = int(match.group()) if match and int(match.group()) else None
+        raise DownloadError(component, error.returncode, http_status) from None
+    if not re.fullmatch(r'[0-9]{3}', status or ''):
+        raise DownloadError(component, 0, None)
 
 
 def download_geodata(destination):
@@ -331,7 +363,8 @@ WantedBy=multi-user.target
 def install(source, sha, domains, language, stage, security=False):
     print('LITE phase: Xray archive', flush=True)
     artifact = stage / ARCHIVE
-    download(f'https://github.com/XTLS/Xray-core/releases/download/{VERSION}/{ARCHIVE}', artifact)
+    download(f'https://github.com/XTLS/Xray-core/releases/download/{VERSION}/{ARCHIVE}', artifact,
+             component='Xray archive')
     payload = stage / 'xray-payload'
     payload.mkdir()
     extract_xray(artifact, payload)
@@ -470,6 +503,8 @@ def main():
                      if Path(frame.filename).parent == Path(__file__).parent)
         failure = {'type': type(error).__name__, 'file': Path(frame.filename).name, 'line': frame.lineno,
                    'errno': getattr(error, 'errno', None), 'exit': getattr(error, 'returncode', None)}
+        if isinstance(error, DownloadError):
+            failure['download'] = error.diagnostic()
         print(f'LITE failure: {json.dumps(failure)}', file=sys.stderr)
         print(f'XRAY AUTO LITE: {error}', file=sys.stderr)
         return 1

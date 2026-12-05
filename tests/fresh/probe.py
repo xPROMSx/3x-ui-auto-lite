@@ -9,6 +9,7 @@ import json
 import os
 import pwd
 import pty
+import queue
 import re
 import select
 from pathlib import Path
@@ -59,7 +60,8 @@ def seed():
     FOREIGN_CERT.parent.mkdir(parents=True)
     run('openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2',
         '-keyout', str(FOREIGN_CERT.parent / 'privkey.pem'), '-out', str(FOREIGN_CERT),
-        '-subj', '/CN=foreign.lite.example')
+        '-subj', '/CN=foreign.lite.example',
+        '-addext', 'subjectAltName=DNS:foreign.lite.example')
     FOREIGN_CERT.with_suffix('.sha256').write_text(hashlib.sha256(FOREIGN_CERT.read_bytes()).hexdigest())
     nginx = Path('/etc/nginx')
     for name in ('sites-available', 'sites-enabled', 'stream-enabled', 'snippets'):
@@ -85,6 +87,65 @@ def tls(domain, *, h2=False):
             if h2:
                 assert conn.selected_alpn_protocol() == 'h2'
             return conn.getpeercert()['serialNumber']
+
+
+def verify_twpm_sni_route():
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(FOREIGN_CERT, FOREIGN_CERT.parent / 'privkey.pem')
+    server_names = []
+    context.set_servername_callback(lambda _socket, name, _context: server_names.append(name))
+    listener = socket.socket()
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(('127.0.0.1', 7444))
+    listener.listen(1)
+    listener.settimeout(10)
+    result = queue.Queue()
+
+    def serve():
+        try:
+            connection, _ = listener.accept()
+            with connection:
+                connection.settimeout(10)
+                proxy = bytearray()
+                while not proxy.endswith(b'\r\n'):
+                    byte = connection.recv(1)
+                    assert byte
+                    proxy.extend(byte)
+                    assert len(proxy) <= 108
+                assert proxy.startswith((b'PROXY TCP4 ', b'PROXY TCP6 '))
+                with context.wrap_socket(connection, server_side=True) as tls_connection:
+                    request = bytearray()
+                    while b'\r\n\r\n' not in request:
+                        request.extend(tls_connection.recv(4096))
+                        assert len(request) <= 16384
+                    assert request.startswith(b'GET / HTTP/')
+                    assert b'Host: foreign.lite.example\r\n' in request
+                    assert server_names == ['foreign.lite.example']
+                    body = b'fixture backend'
+                    tls_connection.sendall(
+                        b'HTTP/1.1 200 OK\r\nContent-Length: ' + str(len(body)).encode()
+                        + b'\r\nConnection: close\r\n\r\n' + body)
+            result.put(None)
+        except BaseException as error:
+            result.put(error)
+        finally:
+            listener.close()
+
+    backend = threading.Thread(target=serve, daemon=True)
+    backend.start()
+    try:
+        response = run('curl', '--noproxy', '*', '--connect-timeout', '5', '--max-time', '12',
+                       '--resolve', 'foreign.lite.example:443:127.0.0.1',
+                       '--cacert', str(FOREIGN_CERT), '-fsS',
+                       'https://foreign.lite.example/', scenario='foreign SNI HTTPS route')
+        backend.join(timeout=13)
+        assert not backend.is_alive(), 'PROXY-aware HTTPS backend did not finish'
+        backend_result = result.get_nowait()
+        if backend_result is not None:
+            raise RuntimeError('PROXY-aware HTTPS backend failed')
+        assert response.stdout == b'fixture backend'
+    finally:
+        listener.close()
 
 
 def cover(domain, role):
@@ -723,6 +784,7 @@ def verify(profile, sha, mode, reboot):
     if mode == 'compatibility':
         assert run('curl', '--noproxy', '*', '-fsS', 'http://127.0.0.1:18088/').stdout == b'foreign active'
         assert run('curl', '--noproxy', '*', '-fsS', 'http://127.0.0.1:18089/', check=False).returncode == 7
+        verify_twpm_sni_route()
         for name, value in FOREIGN.items():
             assert Path(name).read_text() == value
         assert hashlib.sha256(FOREIGN_CERT.read_bytes()).hexdigest() == FOREIGN_CERT.with_suffix('.sha256').read_text()
