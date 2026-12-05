@@ -14,6 +14,7 @@
 [![Update](https://img.shields.io/badge/Update-287F78?style=for-the-badge)](#installation-vs-update)
 [![Support](https://img.shields.io/badge/Support-Donate-EA4AAA?style=for-the-badge)](#support-development)
 
+[![Downloads](https://img.shields.io/github/downloads/xPROMSx/Xray-Auto-Lite/total?label=Downloads)](https://github.com/xPROMSx/Xray-Auto-Lite/releases)
 [![Ubuntu](https://img.shields.io/badge/Ubuntu-24.04%20%7C%2026.04-E95420?logo=ubuntu&logoColor=white)](#installation)
 [![Debian](https://img.shields.io/badge/Debian-13-A81D33?logo=debian&logoColor=white)](#installation)
 
