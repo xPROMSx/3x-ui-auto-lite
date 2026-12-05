@@ -21,6 +21,7 @@ import tempfile
 import traceback
 import zipfile
 
+from manager_metadata import render
 from config import certificate_name, new_state, nginx_http, nginx_stream, save_state, valid_hostname, xray_config
 from connections import links, subscription_urls, SUBSCRIPTION_ROOT
 from clients import initialize_subscriptions
@@ -382,7 +383,7 @@ def tmpfiles_content(nginx_group):
     return f'd /run/xray-auto-lite-socket 2750 {WORKER} {nginx_group} -\n'
 
 
-def install(source, sha, domains, language, stage, security=False):
+def install(source, sha, domains, language, stage, security=False, manager_version='(dev)'):
     print('LITE phase: Xray archive', flush=True)
     artifact = stage / ARCHIVE
     download(f'https://github.com/XTLS/Xray-core/releases/download/{VERSION}/{ARCHIVE}', artifact,
@@ -478,7 +479,7 @@ def install(source, sha, domains, language, stage, security=False):
         for module in ('config.py', 'connections.py', 'runtime.py', 'clients.py', 'security.py'):
             write(LIB / module, (source / 'assets/lite' / module).read_text())
         initialize_subscriptions(state, grp.getgrnam(nginx_group).gr_gid)
-        write(MANAGER, (source / 'xray-latest.sh').read_text(), 0o755)
+        write(MANAGER, render((source / 'xray-latest.sh').read_text(), manager_version), 0o755)
         write(HOOK, DEPLOY_HOOK, 0o755)
         systemctl('enable', 'nginx.service')
         systemctl('enable', '--now', 'certbot.timer')
@@ -501,6 +502,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('sha')
     parser.add_argument('language', choices=('en', 'ru'))
+    parser.add_argument('--manager-version', default='(dev)')
     parser.add_argument('--security', choices=('yes', 'no'), required=True)
     parser.add_argument('--reality')
     parser.add_argument('--xhttp')
@@ -511,7 +513,7 @@ def main():
     try:
         with tempfile.TemporaryDirectory(prefix='xray-lite-') as directory:
             install(Path(__file__).resolve().parents[2], args.sha, domains, args.language, Path(directory),
-                    security=args.security == 'yes')
+                    security=args.security == 'yes', manager_version=args.manager_version)
     except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as error:
         frame = next(frame for frame in reversed(traceback.extract_tb(error.__traceback__))
                      if Path(frame.filename).parent == Path(__file__).parent)
