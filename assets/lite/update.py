@@ -154,10 +154,12 @@ def update(source, sha, language, stage):
     paths = [LIB, RUNTIME / 'config.json', STATE / 'state.json', NGINX_HTTP, NGINX_STREAM,
              UNIT, TMPFILES, HOOK, MANAGER, WEB, original_subroot]
     phase('Update', 'Обновление')
+    unit_changed = not same(UNIT, unit)
+    unit_published = False
     with applying(stage, paths, ('nginx.service', SERVICE),
-                  verify_rollback=lambda before: verify_stack(state, before)):
+                  verify_rollback=lambda before: verify_stack(state, before),
+                  reload_rollback=lambda: unit_published):
         (stage / 'applying').touch()
-        unit_changed = not same(UNIT, unit) or ('xhttp' in state and not same(TMPFILES, tmpfiles))
         xray_changed = (binary != LIB / 'xray' or not same(LIB / 'geoip.dat', payload / 'geoip.dat')
                         or not same(LIB / 'geosite.dat', payload / 'geosite.dat')
                         or not same(RUNTIME / 'config.json', runtime) or unit_changed)
@@ -174,6 +176,7 @@ def update(source, sha, language, stage):
         publish_file(source / 'xray-latest.sh', MANAGER, 0o755)
         publish_file(hook, HOOK, 0o755)
         publish_file(unit, UNIT, 0o644)
+        unit_published = unit_changed
         if 'xhttp' in state:
             publish_file(tmpfiles, TMPFILES, 0o644)
         else:

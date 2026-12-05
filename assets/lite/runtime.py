@@ -90,7 +90,8 @@ def wait_xray(domains):
 
 
 @contextmanager
-def applying(stage, paths, services=('nginx.service', SERVICE, 'certbot.timer'), verify_rollback=None):
+def applying(stage, paths, services=('nginx.service', SERVICE, 'certbot.timer'), verify_rollback=None,
+             reload_rollback=None):
     before = {name: (active(name), subprocess.run(
         ['systemctl', 'is-enabled', '--quiet', name]).returncode == 0) for name in services}
     backups = stage / 'previous'
@@ -135,7 +136,7 @@ def applying(stage, paths, services=('nginx.service', SERVICE, 'certbot.timer'),
             restore('reload systemd unit definitions', systemctl, 'daemon-reload')
         if installation and TMPFILES.exists():
             restore(f'create runtime directory from {TMPFILES}', run, 'systemd-tmpfiles', '--create', TMPFILES.name)
-        if verify_rollback is not None:
+        if verify_rollback is not None and reload_rollback is not None and reload_rollback():
             restore('reload systemd unit definitions', systemctl, 'daemon-reload')
         for name, (running, enabled) in before.items():
             try:

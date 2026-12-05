@@ -85,7 +85,7 @@ class Update(unittest.TestCase):
                     return subprocess.CompletedProcess(args, 0)
                 return real(args, **kwargs)
             with patch.object(runtime, 'active', return_value=True), \
-                 patch.object(runtime, 'systemctl'), patch.object(runtime.subprocess, 'run', side_effect=command):
+                 patch.object(runtime, 'systemctl') as systemctl, patch.object(runtime.subprocess, 'run', side_effect=command):
                 def verify(before):
                     self.assertEqual(live.read_text(), 'before')
                     self.assertTrue(before[runtime.SERVICE][0])
@@ -93,6 +93,7 @@ class Update(unittest.TestCase):
                     with runtime.applying(root, [live], (runtime.SERVICE,), verify_rollback=verify):
                         live.write_text('after')
                         raise RuntimeError('application failed')
+                self.assertNotIn(('daemon-reload',), [call.args for call in systemctl.call_args_list])
             self.assertEqual((root / 'previous' / '0').read_text(), 'before')
 
     def test_strict_rollback_failure_retains_recovery_copy(self):
