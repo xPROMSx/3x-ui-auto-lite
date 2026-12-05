@@ -151,8 +151,7 @@ def applying(stage, paths, services=('nginx.service', SERVICE, 'certbot.timer'),
                             current.rmdir()
                 else:
                     remove(path)
-                    run('cp', '-a', '--no-preserve=ownership', '--', backup, path,
-                        private=verify_rollback is not None)
+                    run('cp', '-a', '--', backup, path, private=verify_rollback is not None)
             else:
                 remove(path)
 
