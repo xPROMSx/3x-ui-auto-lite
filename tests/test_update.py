@@ -206,7 +206,7 @@ class Update(unittest.TestCase):
             try:
                 with patch.object(update.tempfile, 'mkdtemp', return_value=str(stage)), \
                      patch.object(update, 'update', side_effect=runtime.RollbackUnverified('fixture')), \
-                     patch.object(sys, 'argv', ['update.py', 'a' * 40, 'en']), redirect_stderr(io.StringIO()) as output:
+                     patch.object(sys, 'argv', ['update.py', 'a' * 40, 'en', '(dev)']), redirect_stderr(io.StringIO()) as output:
                     self.assertEqual(update.main(), 1)
                 self.assertIn('ROLLBACK UNVERIFIED', output.getvalue())
                 self.assertEqual((stage / 'previous' / '0').read_text(), 'previous state')
@@ -258,6 +258,9 @@ class Update(unittest.TestCase):
     def test_invalid_nginx_candidate_does_not_mutate_installed_stack(self):
         self.apply_fixture(replace_binary=False, failure='nginx')
 
+    def test_manager_rollback_restores_previous_version(self):
+        self.apply_fixture(replace_binary=False, failure='verify')
+
     def apply_fixture(self, replace_binary, failure=None):
         from contextlib import ExitStack
         import hashlib
@@ -292,13 +295,14 @@ class Update(unittest.TestCase):
                                  {'name': 'off', 'uuid': 'b', 'enabled': False, 'subscription_token': 'b' * 48}],
                      'xhttp': {'domain': 'x.example.test', 'path': '/secret/',
                                'cover': {'template': 'A1', 'indices': [0, 0, 0, 0]}}}
+            (locations['MANAGER']).write_text('previous manager')
             (locations['STATE'] / 'state.json').write_text(json.dumps(state))
             (locations['RUNTIME'] / 'config.json').write_text(json.dumps(xray_config(state)))
             for name in ('xray', 'geoip.dat', 'geosite.dat'):
                 (locations['LIB'] / name).write_text('old')
             source = root / 'source'
             (source / 'assets/lite').mkdir(parents=True)
-            (source / 'xray-latest.sh').write_text('manager')
+            (source / 'xray-latest.sh').write_text((Path(__file__).resolve().parents[1] / 'xray-latest.sh').read_text())
             (source / 'assets/lite/config.py').write_text('module')
             generate = ModuleType('generate')
             generate.selection = lambda _code, _indices: [0, 0, 0, 0]
@@ -341,7 +345,10 @@ class Update(unittest.TestCase):
             stack.enter_context(patch.object(update, 'prepare_nginx', side_effect=nginx_candidate))
             stack.enter_context(patch.object(update.grp, 'getgrgid', return_value=SimpleNamespace(gr_name='nginx')))
             stack.enter_context(patch.object(update, 'systemctl'))
-            stack.enter_context(patch.object(update, 'verify_stack'))
+            def verify(_state, before=None):
+                if failure == 'verify' and before is None:
+                    raise RuntimeError('verification failure')
+            stack.enter_context(patch.object(update, 'verify_stack', side_effect=verify))
             real_run = update.run
             def command(*args, **kwargs):
                 if args[0] == 'nginx':
@@ -355,7 +362,7 @@ class Update(unittest.TestCase):
                     return subprocess.CompletedProcess(args, 0)
                 return real_subprocess(args, **kwargs)
             stack.enter_context(patch.object(runtime.subprocess, 'run', side_effect=process))
-            if failure:
+            if failure and failure != 'verify':
                 with self.assertRaisesRegex(RuntimeError, 'invalid .* candidate'):
                     update.update(source, 'f' * 40, 'en', stage)
                 self.assertEqual(json.loads((locations['STATE'] / 'state.json').read_text()), state)
@@ -391,7 +398,15 @@ class Update(unittest.TestCase):
             stack.enter_context(patch.object(update, 'publish_file', side_effect=publish))
             stack.enter_context(patch.object(update, 'remove', side_effect=remove))
             try:
-                update.update(source, 'f' * 40, 'en', stage)
+                if failure == 'verify':
+                    with self.assertRaisesRegex(RuntimeError, 'verification failure'):
+                        update.update(source, 'f' * 40, 'en', stage, 'v1.2.3')
+                    self.assertEqual(locations['MANAGER'].read_text(), 'previous manager')
+                    return
+                update.update(source, 'f' * 40, 'en', stage, 'v1.2.3')
+                manager = locations['MANAGER'].read_text()
+                self.assertIn("MANAGER_VERSION='v1.2.3'", manager)
+                self.assertIn('PROJECT_REF="${XRAY_AUTO_REF:-latest}"', manager)
                 self.assertTrue(probes, 'subscription must be probed during publication')
             finally:
                 server.shutdown()

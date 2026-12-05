@@ -14,6 +14,7 @@ import sys
 import tempfile
 
 import clients
+from manager_metadata import render
 from config import save_state, xray_config
 from connections import SUBSCRIPTION_FILES
 from install import (ARCHIVE, DEPLOY_HOOK, DownloadError, HOOK, LIB, MANAGER, NGINX_HTTP,
@@ -130,7 +131,7 @@ def verify_stack(state, before=None):
                 raise UpdateError(f'cover {role}: index.html missing')
 
 
-def update(source, sha, language, stage):
+def update(source, sha, language, stage, manager_version='(dev)'):
     ru = language == 'ru'
     def phase(en, russian):
         print(russian if ru else en, flush=True)
@@ -209,7 +210,9 @@ def update(source, sha, language, stage):
         publish_file(runtime, RUNTIME / 'config.json', 0o640, RUNTIME.stat().st_gid)
         for module in (source / 'assets/lite').glob('*.py'):
             publish_file(module, LIB / module.name, 0o644)
-        publish_file(source / 'xray-latest.sh', MANAGER, 0o755)
+        manager = stage / 'manager.sh'
+        manager.write_text(render((source / 'xray-latest.sh').read_text(), manager_version))
+        publish_file(manager, MANAGER, 0o755)
         publish_file(hook, HOOK, 0o755)
         publish_file(unit, UNIT, 0o644)
         unit_published = unit_changed
@@ -239,7 +242,7 @@ def update(source, sha, language, stage):
 
 def main():
     source = Path(__file__).resolve().parents[2]
-    sha, language = sys.argv[1:3]
+    sha, language, manager_version = sys.argv[1:4]
     stage = Path(tempfile.mkdtemp(prefix='xray-lite-update-'))
     preserve = False
     def interrupted(signum, _frame):
@@ -247,7 +250,7 @@ def main():
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, interrupted)
     try:
-        update(source, sha, language, stage)
+        update(source, sha, language, stage, manager_version)
     except RollbackUnverified as error:
         preserve = True
         explanation = 'ОШИБКА, ОТКАТ НЕ ПОДТВЕРЖДЁН' if language == 'ru' else 'FAILED, ROLLBACK UNVERIFIED'

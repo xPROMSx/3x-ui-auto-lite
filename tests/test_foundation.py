@@ -61,6 +61,20 @@ class Foundation(unittest.TestCase):
             result = self.shell(f'curl() {{ {response}; }}; pin_project_source; status=$?; [[ -z "$GITHUB_RAW" ]] || exit 98; exit "$status"')
             self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
 
+    def test_latest_resolves_stable_release_before_commit(self):
+        result = self.shell(
+            "curl() { case \"${*: -1}\" in */releases/latest) printf '%s' '{\"tag_name\":\"v1.2.3\"}';; */commits/v1.2.3) printf '%s' '{\"sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}';; *) return 99;; esac; }; "
+            'pin_project_source && printf "%s|%s" "$PROJECT_REF" "$PROJECT_VERSION"', ref='latest')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, f'{SHA}|v1.2.3')
+
+    def test_latest_rejects_missing_or_invalid_release(self):
+        for response in ('return 22', 'printf not-json', "printf '%s' '{\"tag_name\":\"v1.0.0-rc1\"}'"):
+            with self.subTest(response=response):
+                result = self.shell(f'curl() {{ {response}; }}; pin_project_source', ref='latest')
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertNotIn('commits/main', result.stdout)
+
     def test_supported_platforms(self):
         with tempfile.TemporaryDirectory() as folder:
             release = Path(folder) / 'os-release'
@@ -96,6 +110,7 @@ class Foundation(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn('XRAY AUTO LITE (dev)', result.stdout)
             self.assertIn('github.com/xPROMSx/Xray-Auto-Lite', result.stdout)
+            self.assertNotIn('\x1b', result.stdout)
             self.assertIn(label, result.stdout)
             self.assertIn('3. Telegram Web Proxy Manager', result.stdout)
             self.assertIn(update, result.stdout)

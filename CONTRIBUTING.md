@@ -39,4 +39,6 @@ For bugs: reproduce RED, minimal fix, same test GREEN, then applicable suite. Do
 
 ## Release
 
-No release procedure is active yet. Before the first release, implement a verified reproducible asset, complete CI and real clean-VPS acceptance on the exact main SHA, and obtain owner approval. Do not change README installation instructions or publish automatically.
+After owner approval and acceptance on the exact current main SHA, run the manual Prepare Release workflow on main with a new stable `vMAJOR.MINOR.PATCH` version. It creates a tag and a draft release, builds the manager from that tagged commit, downloads both assets and verifies their bytes and checksum. Review the draft and publish it manually only with owner approval. The workflow refuses existing tags and releases. It does not publish the draft.
+
+The source manager resolves `latest` through the latest published stable GitHub release and pins all project files to the tag's commit. A release asset defaults to its embedded commit; `XRAY_AUTO_REF` can explicitly select `main`, a stable tag or an exact SHA. Installed managers default back to `latest` and display the selected release tag, or `(dev)` for main and SHA overrides. A missing or invalid latest release stops the operation without falling back to main.
