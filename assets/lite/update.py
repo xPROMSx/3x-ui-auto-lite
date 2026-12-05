@@ -49,6 +49,40 @@ def publish_file(source, destination, mode, gid=None):
     return True
 
 
+def publish_tree(source, destination, mode, gid=None, remove_stale=False, directory_mode=None):
+    directory_mode = mode if directory_mode is None else directory_mode
+    destination.mkdir(parents=True, exist_ok=True, mode=directory_mode)
+    if not destination.is_dir():
+        raise UpdateError(f'{destination}: expected directory')
+    wanted = set()
+    for candidate in source.rglob('*'):
+        relative = candidate.relative_to(source)
+        target = destination / relative
+        if candidate.is_dir():
+            target.mkdir(parents=True, exist_ok=True, mode=directory_mode)
+            if not target.is_dir():
+                raise UpdateError(f'{target}: expected directory')
+            continue
+        wanted.add(relative)
+        publish_file(candidate, target, mode, gid)
+    owner = 0 if gid is None else gid
+    if destination.stat().st_uid != 0 or destination.stat().st_gid != owner:
+        os.chown(destination, 0, owner)
+    if destination.stat().st_mode & 0o777 != directory_mode:
+        os.chmod(destination, directory_mode)
+    for folder in (path for path in destination.rglob('*') if path.is_dir()):
+        if folder.stat().st_uid != 0 or folder.stat().st_gid != owner:
+            os.chown(folder, 0, owner)
+        if folder.stat().st_mode & 0o777 != directory_mode:
+            os.chmod(folder, directory_mode)
+    if remove_stale:
+        for old in sorted(destination.rglob('*'), reverse=True):
+            if old.is_file() and old.relative_to(destination) not in wanted:
+                remove(old)
+            elif old.is_dir() and not any(old.iterdir()):
+                remove(old)
+
+
 def installed_version():
     result = subprocess.run([LIB / 'xray', 'version'], text=True, capture_output=True, check=False)
     match = re.match(r'Xray\s+(\S+)', result.stdout)
@@ -187,13 +221,8 @@ def update(source, sha, language, stage):
             systemctl('daemon-reload')
         publish_file(http, NGINX_HTTP, 0o600)
         publish_file(stream, NGINX_STREAM, 0o644)
-        remove(WEB)
-        shutil.copytree(covers, WEB)
-        WEB.chmod(0o755)
-        for entry in WEB.rglob('*'):
-            entry.chmod(0o755 if entry.is_dir() else 0o644)
-        remove(original_subroot)
-        run('cp', '-a', '--', subroot, original_subroot, private=True)
+        publish_tree(covers, WEB, 0o644, remove_stale=True, directory_mode=0o755)
+        publish_tree(subroot, original_subroot, 0o640, gid, remove_stale=True, directory_mode=0o750)
         if xray_changed:
             systemctl('start', SERVICE)
         if nginx_changed:

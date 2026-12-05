@@ -96,6 +96,42 @@ class Update(unittest.TestCase):
                 self.assertNotIn(('daemon-reload',), [call.args for call in systemctl.call_args_list])
             self.assertEqual((root / 'previous' / '0').read_text(), 'before')
 
+    def test_strict_rollback_restores_directory_contents_in_place(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            live = root / 'subscriptions'
+            client = live / ('a' * 48)
+            client.mkdir(parents=True)
+            client.chmod(0o750)
+            subscription = client / 'raw.txt'
+            subscription.write_text('before')
+            subscription.chmod(0o640)
+            real = subprocess.run
+            def command(args, **kwargs):
+                if args[0] == 'systemctl':
+                    return subprocess.CompletedProcess(args, 0)
+                return real(args, **kwargs)
+            with patch.object(runtime, 'active', return_value=True), \
+                 patch.object(runtime, 'systemctl'), patch.object(runtime.subprocess, 'run', side_effect=command):
+                def verify(_before):
+                    self.assertTrue(client.is_dir())
+                    self.assertEqual(client.stat().st_mode & 0o777, 0o750)
+                    self.assertEqual(subscription.read_text(), 'before')
+                    self.assertEqual(subscription.stat().st_mode & 0o777, 0o640)
+                    self.assertFalse((client / 'new.txt').exists())
+                with self.assertRaisesRegex(RuntimeError, 'application failed'):
+                    with runtime.applying(root, [live], (runtime.SERVICE,), verify_rollback=verify):
+                        subscription.write_text('after')
+                        subscription.chmod(0o600)
+                        client.chmod(0o700)
+                        (client / 'new.txt').write_text('candidate')
+                        raise RuntimeError('application failed')
+            self.assertTrue(client.is_dir())
+            self.assertEqual(client.stat().st_mode & 0o777, 0o750)
+            self.assertEqual(subscription.read_text(), 'before')
+            self.assertEqual(subscription.stat().st_mode & 0o777, 0o640)
+            self.assertFalse((client / 'new.txt').exists())
+
     def test_strict_rollback_failure_retains_recovery_copy(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -229,9 +265,12 @@ class Update(unittest.TestCase):
         import zipfile
         import clients
         import install
+        from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+        from threading import Thread
         from config import xray_config
+        import urllib.request
 
-        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+        with tempfile.TemporaryDirectory(dir='/tmp') as tmp, ExitStack() as stack:
             root = Path(tmp)
             names = ('STATE', 'LIB', 'RUNTIME', 'WEB', 'NGINX_HTTP', 'NGINX_STREAM',
                      'UNIT', 'TMPFILES', 'HOOK', 'MANAGER')
@@ -239,7 +278,12 @@ class Update(unittest.TestCase):
             for name in ('STATE', 'LIB', 'RUNTIME', 'WEB'):
                 locations[name].mkdir()
             subroot = root / 'subscriptions'
-            subroot.mkdir()
+            original_subroot = subroot
+            subroot.mkdir(mode=0o755)
+            (subroot / ('a' * 48)).mkdir(mode=0o755)
+            (subroot / ('a' * 48) / 'raw.txt').write_text('vless://a@example.test:443\n')
+            (subroot / ('a' * 48) / 'raw.txt').chmod(0o644)
+            (subroot / ('a' * 48)).chmod(0o755)
             stage = root / 'stage'
             stage.mkdir()
             state = {'identity': 'xray-auto-lite', 'source_sha': 'old', 'geodata_release': 'old',
@@ -268,7 +312,7 @@ class Update(unittest.TestCase):
             for name, path in locations.items():
                 stack.enter_context(patch.object(update, name, path))
             stack.enter_context(patch.object(clients, 'SUBSCRIPTION_ROOT', subroot))
-            stack.enter_context(patch.object(update.os, 'chown'))
+            stack.enter_context(patch.object(update.os, 'chown', side_effect=lambda path, uid, gid: None))
             stack.enter_context(patch.object(update, 'installed_version', return_value=
                                 'old-version' if replace_binary else update.VERSION.removeprefix('v')))
             archive = root / 'fixture.zip'
@@ -319,7 +363,40 @@ class Update(unittest.TestCase):
                     self.assertEqual((locations['LIB'] / name).read_text(), 'old')
                 self.assertFalse((stage / 'previous').exists())
                 return
-            update.update(source, 'f' * 40, 'en', stage)
+            class Quiet(SimpleHTTPRequestHandler):
+                def log_message(self, *_args):
+                    pass
+            server = ThreadingHTTPServer(('127.0.0.1', 0),
+                lambda *args, **kwargs: Quiet(*args, directory=str(original_subroot), **kwargs))
+            worker = Thread(target=server.serve_forever)
+            worker.start()
+            address = f'http://127.0.0.1:{server.server_port}/{"a" * 48}/raw.txt'
+            probes = []
+            def probe():
+                with urllib.request.urlopen(address) as response:
+                    self.assertEqual(response.status, 200)
+                    self.assertTrue(response.read())
+                probes.append(True)
+            real_publish_file = update.publish_file
+            def publish(source_file, destination, *args, **kwargs):
+                changed = real_publish_file(source_file, destination, *args, **kwargs)
+                if changed and destination.is_relative_to(original_subroot):
+                    probe()
+                return changed
+            real_remove = update.remove
+            def remove(path):
+                real_remove(path)
+                if path == original_subroot:
+                    probe()
+            stack.enter_context(patch.object(update, 'publish_file', side_effect=publish))
+            stack.enter_context(patch.object(update, 'remove', side_effect=remove))
+            try:
+                update.update(source, 'f' * 40, 'en', stage)
+                self.assertTrue(probes, 'subscription must be probed during publication')
+            finally:
+                server.shutdown()
+                worker.join()
+                server.server_close()
             new_state = json.loads((locations['STATE'] / 'state.json').read_text())
             expected = dict(state, source_sha='f' * 40, geodata_release='new-release')
             self.assertEqual(new_state, expected)
