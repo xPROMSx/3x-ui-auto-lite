@@ -650,8 +650,12 @@ def verify_update(profile, sha, mode):
             else:
                 raise AssertionError('disabled subscription was accessible')
         verify_reboot_routing(snapshot, roles, denied_uris)
+        xray_invocation = run('systemctl', 'show', '-p', 'InvocationID', '--value', UNIT).stdout
+        nginx_invocation = run('systemctl', 'show', '-p', 'InvocationID', '--value', 'nginx.service').stdout
         manager_update()
         assert json.loads(STATE.read_text()) == state
+        assert run('systemctl', 'show', '-p', 'InvocationID', '--value', UNIT).stdout == xray_invocation
+        assert run('systemctl', 'show', '-p', 'InvocationID', '--value', 'nginx.service').stdout == nginx_invocation
         runtime = Path('/etc/xray-auto-lite-runtime/config.json')
         runtime.write_text(runtime.read_text() + '\n')
         old_runtime = runtime.read_bytes()

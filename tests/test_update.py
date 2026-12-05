@@ -115,7 +115,12 @@ class Update(unittest.TestCase):
                         raise RuntimeError('application failed')
             self.assertEqual((root / 'previous' / '0').read_text(), 'before')
 
-    def test_sigterm_during_application_runs_verified_rollback(self):
+    def test_signals_during_application_run_verified_rollback(self):
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(signal=sig):
+                self.signal_fixture(sig)
+
+    def signal_fixture(self, sig):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             live = root / 'config'
@@ -127,7 +132,7 @@ class Update(unittest.TestCase):
                 return real(args, **kwargs)
             def interrupted(_signal, _frame):
                 raise InterruptedError('terminated')
-            previous = signal.signal(signal.SIGTERM, interrupted)
+            previous = signal.signal(sig, interrupted)
             try:
                 with patch.object(runtime, 'active', return_value=True), \
                      patch.object(runtime, 'systemctl'), patch.object(runtime.subprocess, 'run', side_effect=command):
@@ -136,9 +141,9 @@ class Update(unittest.TestCase):
                     with self.assertRaises(InterruptedError):
                         with runtime.applying(root, [live], (runtime.SERVICE,), verify_rollback=verify):
                             live.write_text('after')
-                            os.kill(os.getpid(), signal.SIGTERM)
+                            os.kill(os.getpid(), sig)
             finally:
-                signal.signal(signal.SIGTERM, previous)
+                signal.signal(sig, previous)
             self.assertEqual(live.read_text(), 'before')
 
     def test_apply_preserves_client_state_and_disabled_subscription(self):
